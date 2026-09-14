@@ -4,6 +4,7 @@ import json
 import re
 import os
 import base64
+import shutil
 import traceback
 from typing import Optional, Dict, Any, Tuple, List
 from pathlib import Path
@@ -1533,13 +1534,33 @@ class GeminiClient:
                         )
                     
                         if final_path:
-                            should_remove_watermark = self.settings.remove_watermark or request.remove_watermark
+                            should_remove_watermark = (
+                                self.settings.remove_watermark
+                                if request.remove_watermark is None
+                                else request.remove_watermark
+                            )
                             logger.info(
                                 "image_download_complete",
                                 path=final_path,
                                 remove_watermark=should_remove_watermark,
                             )
                             if should_remove_watermark:
+                                original_path = Path(final_path).parent / "originals" / Path(final_path).name
+                                try:
+                                    original_path.parent.mkdir(parents=True, exist_ok=True)
+                                    shutil.copy2(final_path, original_path)
+                                    logger.info(
+                                        "original_image_archived",
+                                        source=final_path,
+                                        archive=str(original_path),
+                                    )
+                                except Exception as archive_error:
+                                    logger.warning(
+                                        "original_image_archive_failed",
+                                        source=final_path,
+                                        archive=str(original_path),
+                                        error=str(archive_error),
+                                    )
                                 logger.info("watermark_removal_start", path=final_path)
                                 final_path = await self.remove_watermark(final_path)
                                 logger.info(

@@ -84,6 +84,18 @@ class FeminiWatermarkRemover(WatermarkRemover):
                 return self._v2_mask
         return None
 
+    def _load_calibrated_v2_masks(self) -> dict[int, np.ndarray]:
+        masks = {}
+        for scale, filename in (
+            (2, "gemini_watermark_v2_calibrated_48px.png"),
+            (4, "gemini_watermark_v2_calibrated_96px.png"),
+        ):
+            path = Path(__file__).parent / filename
+            mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+            if mask is not None:
+                masks[scale] = mask.astype(np.float32) / 255.0
+        return masks
+
     def remove_watermark(self, image: np.ndarray,
                         force_size: Optional[WatermarkSize] = None,
                         force_margin: Optional[int] = None,
@@ -97,6 +109,42 @@ class FeminiWatermarkRemover(WatermarkRemover):
             return super().remove_watermark(image, force_size=force_size, alpha_map=alpha_map, auto_detect=False)
 
         height, width = image.shape[:2]
+
+        # Calibration images with a black background need deterministic
+        # restoration. Correlation is undefined on black pixels and can select
+        # an arbitrary location with a perfect-looking score.
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        lower_right = gray[int(height * 0.50):, int(width * 0.50):]
+        if float(np.median(gray)) <= 2.0 and float(lower_right.mean()) <= 8.0:
+            bright = (gray > 10).astype(np.uint8)
+            bright[:int(height * 0.50), :] = 0
+            bright[:, :int(width * 0.50)] = 0
+            components, _, stats, _ = cv2.connectedComponentsWithStats(bright, 8)
+            candidates = []
+            for component in range(1, components):
+                x, y, w, h, area = stats[component]
+                if area < 100 or w < 20 or h < 20 or w > 140 or h > 140:
+                    continue
+                candidates.append((area, x, y, w, h))
+
+            if candidates:
+                _, x, y, w, h = max(candidates)
+                footprint = max(w, h)
+                if footprint <= 52:
+                    footprint = 48
+                elif footprint <= 108:
+                    footprint = 96
+                center_x = x + w / 2.0
+                center_y = y + h / 2.0
+                left = max(0, int(round(center_x - footprint / 2.0)))
+                top = max(0, int(round(center_y - footprint / 2.0)))
+                result = image.copy()
+                result[top:top+footprint, left:left+footprint] = 0
+                print(
+                    f"Black calibration watermark removed at "
+                    f"({left}, {top}) size={footprint}"
+                )
+                return result
         
         # We will collect all matches here to find the absolute best if strict detection fails
         all_configs = []
@@ -110,7 +158,10 @@ class FeminiWatermarkRemover(WatermarkRemover):
 
         # --- NEW V2 WATERMARK CHECK ---
         v2_mask = self._load_v2_mask()
+        calibrated_v2_masks = self._load_calibrated_v2_masks()
         v2_w, v2_h = 24, 24
+        scaled_v2_configs = []
+        calibrated_configs = []
         if v2_mask is not None:
             # Check margins 48 and 49
             for test_margin in [48, 49]:
@@ -126,6 +177,104 @@ class FeminiWatermarkRemover(WatermarkRemover):
                                 valid_configs.append((corr, 'V2', test_margin, x, y))
                     except Exception:
                         pass
+
+            # High-resolution Gemini downloads can scale the V2 star by 2x-4x
+            # and keep the proportional 48px edge margin.
+            gray_image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            image_highpass = gray_image - cv2.GaussianBlur(gray_image, (0, 0), 3)
+            for scale in (2, 3, 4):
+                scaled_mask = cv2.resize(
+                    v2_mask * 255.0,
+                    (v2_w * scale, v2_h * scale),
+                    interpolation=cv2.INTER_LINEAR,
+                ).astype(np.float32)
+                mask_highpass = scaled_mask - cv2.GaussianBlur(scaled_mask, (0, 0), 3)
+                margin = 48 * scale
+                x = width - scaled_mask.shape[1] - margin
+                y = height - scaled_mask.shape[0] - margin
+                if x < 0 or y < 0:
+                    continue
+                roi = image_highpass[y:y+scaled_mask.shape[0], x:x+scaled_mask.shape[1]]
+                score = cv2.matchTemplate(roi, mask_highpass, cv2.TM_CCOEFF_NORMED)[0, 0]
+                if np.isfinite(score):
+                    scaled_v2_configs.append((float(score), scaled_mask / 255.0, x, y, scale))
+
+            # Some normal-resolution Gemini downloads place the V2 mark above
+            # the bottom edge. Search the lower image area instead of assuming
+            # a fixed margin, while excluding unrelated upper-scene matches.
+            search_top = int(height * 0.60)
+            for scale in (1, 2, 3, 4):
+                scaled_mask = cv2.resize(
+                    v2_mask * 255.0,
+                    (v2_w * scale, v2_h * scale),
+                    interpolation=cv2.INTER_LINEAR,
+                ).astype(np.float32)
+                mask_highpass = scaled_mask - cv2.GaussianBlur(scaled_mask, (0, 0), 3)
+                search_region = image_highpass[search_top:, :]
+                match = cv2.matchTemplate(search_region, mask_highpass, cv2.TM_CCOEFF_NORMED)
+                _, score, _, location = cv2.minMaxLoc(match)
+                if np.isfinite(score):
+                    scaled_v2_configs.append((
+                        float(score),
+                        scaled_mask / 255.0,
+                        location[0],
+                        location[1] + search_top,
+                        scale,
+                    ))
+
+            # Prefer masks sampled from current Gemini black-background
+            # calibrations when searching normal images at arbitrary positions.
+            for scale, calibrated_mask in calibrated_v2_masks.items():
+                mask_pixels = calibrated_mask * 255.0
+                mask_highpass = mask_pixels - cv2.GaussianBlur(mask_pixels, (0, 0), 3)
+                search_region = image_highpass[search_top:, :]
+                match = cv2.matchTemplate(search_region, mask_highpass, cv2.TM_CCOEFF_NORMED)
+                _, score, _, location = cv2.minMaxLoc(match)
+                if np.isfinite(score):
+                    calibrated_configs.append((
+                        float(score),
+                        calibrated_mask,
+                        location[0],
+                        location[1] + search_top,
+                        scale,
+                    ))
+
+                # Also test the calibrated proportional position used by the
+                # black calibration images. This is reliable for large outputs
+                # where scene texture can beat the watermark in a free search.
+                margin = 48 * scale
+                x = width - calibrated_mask.shape[1] - margin
+                y = height - calibrated_mask.shape[0] - margin
+                if x >= 0 and y >= 0:
+                    roi = image_highpass[y:y+calibrated_mask.shape[0], x:x+calibrated_mask.shape[1]]
+                    score = cv2.matchTemplate(roi, mask_highpass, cv2.TM_CCOEFF_NORMED)[0, 0]
+                    if np.isfinite(score):
+                        calibrated_configs.append((float(score), calibrated_mask, x, y, scale))
+
+        # Gemini's high-resolution download is commonly 2x the manual download.
+        # In that case the legacy 48px watermark and its margin are scaled too.
+        scaled_configs = []
+        for scale in (2, 3):
+            scaled_w = 48 * scale
+            scaled_h = 48 * scale
+            scaled_alpha = cv2.resize(
+                self.alpha_map_small,
+                (scaled_w, scaled_h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            for base_margin in (32, 64, 96):
+                scaled_margin = base_margin * scale
+                x = width - scaled_w - scaled_margin
+                y = height - scaled_h - scaled_margin
+                if x < 0 or y < 0:
+                    continue
+                roi = image[y:y+scaled_h, x:x+scaled_w]
+                try:
+                    corr = get_laplacian_corr(roi, scaled_alpha * 255.0)
+                    if not np.isnan(corr):
+                        scaled_configs.append((corr, scaled_alpha, scaled_margin, x, y))
+                except Exception:
+                    pass
 
         # --- OLD WATERMARK CHECK FALLBACK ---
         configs_to_try = []
@@ -164,6 +313,16 @@ class FeminiWatermarkRemover(WatermarkRemover):
 
         # Helper function to apply a configuration
         def apply_config(best_corr, best_size, best_margin, bx, by, is_fallback=False):
+            if isinstance(best_size, np.ndarray):
+                print(
+                    f"Legacy Watermark detected: Applying scaled SMALL, "
+                    f"margin={best_margin} (correlation: {best_corr:.2f})"
+                )
+                roi = image[by:by+best_size.shape[0], bx:bx+best_size.shape[1]]
+                restored = self.remove_watermark_from_region(roi, best_size)
+                result = image.copy()
+                result[by:by+best_size.shape[0], bx:bx+best_size.shape[1]] = restored
+                return result
             if best_size == 'V2':
                 prefix = "Standard detection failed." if is_fallback else "New V2 Watermark detected"
                 print(f"{prefix} Applying V2 at ({bx}, {by}) [margin {best_margin}] (correlation: {best_corr:.2f})")
@@ -179,16 +338,67 @@ class FeminiWatermarkRemover(WatermarkRemover):
                 print(f"{prefix} Applying legacy size={best_size.name}, margin={best_margin} (correlation: {best_corr:.2f})")
                 return super(FeminiWatermarkRemover, self).remove_watermark(image, force_size=best_size, alpha_map=alpha_map, auto_detect=False)
 
-        # 1. Try to apply the best valid configuration
+        if calibrated_configs:
+            best_score, best_mask, best_x, best_y, best_scale = max(
+                calibrated_configs, key=lambda config: config[0]
+            )
+            if best_score >= 0.25:
+                print(
+                    f"Calibrated V2 Watermark detected: applying scale={best_scale} "
+                    f"at ({best_x}, {best_y}) (correlation: {best_score:.2f})"
+                )
+                roi = image[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]]
+                mask_3ch = np.stack([best_mask] * 3, axis=-1)
+                restored = (roi.astype(np.float32) - 255.0 * mask_3ch) / np.clip(
+                    1.0 - mask_3ch, 0.001, 1.0
+                )
+                result = image.copy()
+                result[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]] = np.clip(
+                    restored, 0, 255
+                ).astype(np.uint8)
+                return result
+
+        if scaled_v2_configs and not calibrated_v2_masks:
+            best_score, best_mask, best_x, best_y, best_scale = max(
+                scaled_v2_configs, key=lambda config: config[0]
+            )
+            # Arbitrary-position matches need a stronger score than the
+            # proportional-position checks to avoid mistaking scene texture
+            # for the watermark.
+            if best_score >= 0.40:
+                print(
+                    f"Scaled V2 Watermark detected: applying scale={best_scale} "
+                    f"at ({best_x}, {best_y}) (correlation: {best_score:.2f})"
+                )
+                roi = image[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]]
+                mask_3ch = np.stack([best_mask] * 3, axis=-1)
+                restored = (roi.astype(np.float32) - 255.0 * mask_3ch) / np.clip(
+                    1.0 - mask_3ch, 0.001, 1.0
+                )
+                result = image.copy()
+                result[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]] = np.clip(
+                    restored, 0, 255
+                ).astype(np.uint8)
+                return result
+
+        # 1. Prefer a confident match at the actual downloaded scale.
+        confident_scaled = [config for config in scaled_configs if config[0] > 0.40]
+        if confident_scaled:
+            return apply_config(*max(confident_scaled, key=lambda x: x[0]))
+
+        # 2. Try to apply a confident standard configuration
         if valid_configs:
             valid_configs.sort(reverse=True, key=lambda x: x[0])
             return apply_config(*valid_configs[0], is_fallback=False)
             
-        # 2. Smart fallback: if strict detection failed, apply the config that had the absolute highest correlation
+        # 3. Do not edit unrelated pixels when no confident watermark match exists.
         if all_configs:
             all_configs.sort(reverse=True, key=lambda x: x[0])
-            return apply_config(*all_configs[0], is_fallback=True)
+            best_config = all_configs[0]
+            if best_config[0] >= 0.40:
+                return apply_config(*best_config, is_fallback=True)
 
+        print("No confident watermark detected; leaving image unchanged")
         return image
 
 def is_url(path: str) -> bool:
