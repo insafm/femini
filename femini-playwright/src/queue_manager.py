@@ -29,6 +29,7 @@ class Request:
     filename_suffix: str = ""
     save_dir: Optional[str] = None
     download: bool = False
+    remove_watermark: bool = True
     metadata: Optional[Dict[str, Any]] = None
     required_json_keys: Optional[List[str]] = None
     retry_count: int = 0

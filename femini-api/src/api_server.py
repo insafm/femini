@@ -304,6 +304,7 @@ async def submit_request(request: SubmitRequest):
             filename_suffix=request.filename_suffix,
             save_dir=request.save_dir,
             download=request.download,
+            remove_watermark=request.remove_watermark,
             required_json_keys=request.required_json_keys,
             retry=request.retry,
         )

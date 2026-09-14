@@ -1517,6 +1517,14 @@ class GeminiClient:
                     
                     # Download image if requested OR if we need to return data (to process watermark)
                     if should_save_to_disk or should_return_data:
+                        logger.info(
+                            "image_download_start",
+                            task_id=request.task_id if hasattr(request, "task_id") else None,
+                            download=should_save_to_disk,
+                            return_image_data=should_return_data,
+                            remove_watermark=request.remove_watermark,
+                            settings_remove_watermark=self.settings.remove_watermark,
+                        )
                         final_path, _ = await self.download_image(
                             result_url,
                             save_dir=request.save_dir,
@@ -1525,9 +1533,20 @@ class GeminiClient:
                         )
                     
                         if final_path:
-                            if self.settings.remove_watermark:
+                            should_remove_watermark = self.settings.remove_watermark or request.remove_watermark
+                            logger.info(
+                                "image_download_complete",
+                                path=final_path,
+                                remove_watermark=should_remove_watermark,
+                            )
+                            if should_remove_watermark:
+                                logger.info("watermark_removal_start", path=final_path)
                                 final_path = await self.remove_watermark(final_path)
-                                logger.info("image_fully_processed", url=result_url[:60], path=final_path)
+                                logger.info(
+                                    "watermark_removal_complete",
+                                    path=final_path,
+                                    exists=bool(final_path and os.path.exists(final_path)),
+                                )
                             else:
                                 logger.info("image_downloaded_without_watermark_removal", path=final_path)
                             
@@ -1547,6 +1566,13 @@ class GeminiClient:
                             # BUT we need the file for watermark removal. 
                             # Decision: Always save to disk for now if processing is needed, 
                             # but only return the 'path' in response if should_save_to_disk is True.
+
+                        else:
+                            logger.error(
+                                "image_download_complete_without_path",
+                                url=result_url[:80],
+                                save_dir=request.save_dir,
+                            )
 
                     # Build response
                     response = {
