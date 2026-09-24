@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     # Gemini settings
     base_url: str = "https://gemini.google.com/app"
     max_timeout: int = 180
-    timeout: int = 60
+    timeout: int = 180
     max_retries: int = 5
     worker_task_timeout: int = 300  # Hard timeout (seconds) for a single task in the worker
     image_generation_timeout: int = 600

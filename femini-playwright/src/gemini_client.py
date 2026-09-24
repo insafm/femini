@@ -749,8 +749,8 @@ class GeminiClient:
                           force_json: bool = False, force_text: bool = False, retry_count: int = 0) -> Optional[str]:
         """
         Wait until the response is complete and return the text.
-        Strictly uses 'message-content' selector from bananabot2.py
-        Timeout set to 60s for non-image responses.
+        Strictly uses 'message-content' selector from bananabot2.py.
+        The initial wait uses the configured response timeout.
         """
         # Use timeout from settings
         timeout_seconds = self.settings.timeout
