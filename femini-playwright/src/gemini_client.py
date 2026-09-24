@@ -637,6 +637,16 @@ class GeminiClient:
             send_selector = "[data-test-id='send-button-container'] button[aria-label*='Send']"
             sent = False
 
+            # Stop an unfinished previous response before submitting the retry.
+            stop_button = self.page.locator("button[aria-label='Stop response']").first
+            if await stop_button.is_visible(timeout=1000):
+                logger.info("stop_button_visible_clicking_before_send")
+                await stop_button.click()
+                try:
+                    await stop_button.wait_for(state="hidden", timeout=3000)
+                except PlaywrightTimeoutError:
+                    logger.warning("stop_button_still_visible_after_click")
+
             for attempt in range(3):
                 try:
                     send_button = self.page.locator(send_selector).first
