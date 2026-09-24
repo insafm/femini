@@ -96,6 +96,32 @@ class FeminiWatermarkRemover(WatermarkRemover):
                 masks[scale] = mask.astype(np.float32) / 255.0
         return masks
 
+    def _remove_calibrated_watermark(
+        self,
+        image: np.ndarray,
+        mask: np.ndarray,
+        x: int,
+        y: int,
+    ) -> np.ndarray:
+        """Remove a calibrated mark with a padded footprint to clear antialiasing."""
+        size = mask.shape[0]
+        padding = max(2, round(size / 8))
+        footprint_size = size + 2 * padding
+        footprint = cv2.resize(
+            mask,
+            (footprint_size, footprint_size),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        footprint = (footprint > 0.004).astype(np.uint8) * 255
+        footprint = cv2.dilate(footprint, np.ones((3, 3), np.uint8), iterations=1)
+        full_mask = np.zeros(image.shape[:2], np.uint8)
+        left = max(0, x - padding)
+        top = max(0, y - padding)
+        right = min(image.shape[1], left + footprint_size)
+        bottom = min(image.shape[0], top + footprint_size)
+        full_mask[top:bottom, left:right] = footprint[:bottom-top, :right-left]
+        return cv2.inpaint(image, full_mask, 5, cv2.INPAINT_TELEA)
+
     def remove_watermark(self, image: np.ndarray,
                         force_size: Optional[WatermarkSize] = None,
                         force_margin: Optional[int] = None,
@@ -251,6 +277,22 @@ class FeminiWatermarkRemover(WatermarkRemover):
                     if np.isfinite(score):
                         calibrated_configs.append((float(score), calibrated_mask, x, y, scale))
 
+                    # The calibrated mask preserves the watermark's absolute
+                    # intensity, so also score the original pixels at the
+                    # known proportional location. This is more reliable than
+                    # high-pass matching when the watermark sits on dark cloth.
+                    raw_roi = cv2.cvtColor(
+                        image[y:y+calibrated_mask.shape[0], x:x+calibrated_mask.shape[1]],
+                        cv2.COLOR_BGR2GRAY,
+                    ).astype(np.float32)
+                    raw_score = cv2.matchTemplate(
+                        raw_roi,
+                        (calibrated_mask * 255.0).astype(np.float32),
+                        cv2.TM_CCOEFF_NORMED,
+                    )[0, 0]
+                    if np.isfinite(raw_score):
+                        calibrated_configs.append((float(raw_score), calibrated_mask, x, y, scale))
+
         # Gemini's high-resolution download is commonly 2x the manual download.
         # In that case the legacy 48px watermark and its margin are scaled too.
         scaled_configs = []
@@ -347,16 +389,9 @@ class FeminiWatermarkRemover(WatermarkRemover):
                     f"Calibrated V2 Watermark detected: applying scale={best_scale} "
                     f"at ({best_x}, {best_y}) (correlation: {best_score:.2f})"
                 )
-                roi = image[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]]
-                mask_3ch = np.stack([best_mask] * 3, axis=-1)
-                restored = (roi.astype(np.float32) - 255.0 * mask_3ch) / np.clip(
-                    1.0 - mask_3ch, 0.001, 1.0
+                return self._remove_calibrated_watermark(
+                    image, best_mask, best_x, best_y
                 )
-                result = image.copy()
-                result[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]] = np.clip(
-                    restored, 0, 255
-                ).astype(np.uint8)
-                return result
 
         if scaled_v2_configs and not calibrated_v2_masks:
             best_score, best_mask, best_x, best_y, best_scale = max(
