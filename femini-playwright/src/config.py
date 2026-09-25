@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     max_timeout: int = 180
     timeout: int = 180
     max_retries: int = 5
+    json_key_check_wait_seconds: int = 8
     worker_task_timeout: int = 300  # Hard timeout (seconds) for a single task in the worker
     image_generation_timeout: int = 600
     

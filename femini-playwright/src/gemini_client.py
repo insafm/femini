@@ -1724,17 +1724,31 @@ class GeminiClient:
                         # --- Key validation with retry ---
                         required_keys = getattr(request, "required_json_keys", None)
                         if required_keys and result_dict.get("json") is not None:
-                            # Wait a moment and re-read the DOM before checking keys.
-                            # Gemini may still be streaming the tail of the response when
-                            # the stability poll fires; re-reading often gets the full JSON
-                            # without needing a full retry round-trip.
-                            await asyncio.sleep(5)
-                            try:
-                                message_elements = self.page.locator("message-content")
-                                count = await message_elements.count()
-                                if count > 0:
-                                    fresh_text = (await message_elements.nth(count - 1).evaluate("el => el.innerText") or "").strip()
-                                    if fresh_text and len(fresh_text) > len(response_text):
+                            key_retry = 0
+                            max_keys_retries = self.settings.max_retries if request.retry else 0
+
+                            # Gemini can finish the visible message before the JSON tail
+                            # is registered in the DOM. Poll only while keys are missing.
+                            missing = self._validate_json_keys(result_dict["json"], required_keys)
+                            if missing:
+                                deadline = time.monotonic() + self.settings.json_key_check_wait_seconds
+                                stable_polls = 0
+                                while time.monotonic() < deadline and missing:
+                                    await asyncio.sleep(0.5)
+                                    try:
+                                        message_elements = self.page.locator("message-content")
+                                        count = await message_elements.count()
+                                        if count == 0:
+                                            continue
+
+                                        fresh_text = (await message_elements.nth(count - 1).evaluate("el => el.innerText") or "").strip()
+                                        if not fresh_text or fresh_text == response_text:
+                                            stable_polls += 1
+                                            if stable_polls >= 3:
+                                                break
+                                            continue
+
+                                        stable_polls = 0
                                         logger.info("json_key_check_refreshed_text", old_len=len(response_text), new_len=len(fresh_text))
                                         response_text = fresh_text
                                         result_dict["text"] = response_text
@@ -1747,12 +1761,13 @@ class GeminiClient:
                                                 result_dict["text"] = repaired
                                                 response_text = repaired
                                             except Exception:
-                                                pass
-                            except Exception as refresh_err:
-                                logger.debug("json_key_check_refresh_failed", error=str(refresh_err))
+                                                continue
+                                        missing = self._validate_json_keys(result_dict["json"], required_keys)
+                                    except Exception as refresh_err:
+                                        logger.debug("json_key_check_refresh_failed", error=str(refresh_err))
 
-                            key_retry = 0
-                            max_keys_retries = self.settings.max_retries if request.retry else 0
+                                if not missing:
+                                    logger.info("json_keys_found_after_dom_wait")
                             
                             while key_retry < max_keys_retries:
                                 missing = self._validate_json_keys(result_dict["json"], required_keys)
