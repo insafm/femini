@@ -212,15 +212,58 @@ class GeminiClient:
     async def wait_for_dashboard(self):
         """Wait for AI Studio dashboard to load"""
         try:
-            await self.page.wait_for_url(
-                lambda url: "gemini.google.com/app" in url,
-                timeout=self.settings.request_timeout * 1000
+            await self.page.wait_for_function(
+                """() => {
+                    const editor = document.querySelector("rich-textarea div.ql-editor");
+                    const signIn = Array.from(document.querySelectorAll("button, a"))
+                        .some(element => element.offsetParent !== null &&
+                            element.textContent.trim().toLowerCase() === "sign in");
+                    return Boolean(editor && !signIn);
+                }""",
+                timeout=self.settings.request_timeout * 1000,
             )
             await asyncio.sleep(2)
             logger.info("dashboard_loaded")
         except Exception as e:
+            await self.dump_page_content("authentication_failed")
             logger.error("error_waiting_for_dashboard", error=str(e), trace=traceback.format_exc())
             raise
+
+    async def _get_login_blocker(self) -> Optional[str]:
+        """Return the current Google login blocker, if one is visible."""
+        blocker_selectors = {
+            "password_required": "input[name='Passwd']",
+            "captcha_required": "iframe[src*='recaptcha'], iframe[title*='reCAPTCHA'], [id*='captcha'], [class*='captcha']",
+        }
+        for blocker, selector in blocker_selectors.items():
+            try:
+                if await self.page.locator(selector).first.is_visible(timeout=500):
+                    return blocker
+            except Exception:
+                pass
+
+        try:
+            url = self.page.url.lower()
+            body_text = (await self.page.locator("body").inner_text(timeout=500)).lower()
+            captcha_terms = ("recaptcha", "captcha", "i'm not a robot", "verify you are human")
+            if "challenge" in url or any(term in body_text for term in captcha_terms):
+                return "captcha_required"
+        except Exception:
+            pass
+        return None
+
+    async def _wait_for_captcha_resolution(self, timeout: int = 60) -> None:
+        """Wait for a manually solved Google CAPTCHA before continuing login."""
+        logger.warning("captcha_blocking_login_waiting_for_manual_resolution", timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if await self._get_login_blocker() != "captcha_required":
+                logger.info("captcha_resolved_continuing_login")
+                return
+            await asyncio.sleep(1)
+
+        await self.dump_page_content("captcha_timeout")
+        raise RuntimeError(f"Google CAPTCHA was not resolved within {timeout} seconds")
 
     async def _is_logged_in_on_current_page(self) -> bool:
         """
@@ -397,13 +440,16 @@ class GeminiClient:
                 await self.click_next_button()
 
         # Check for password or direct login
-        password_input = self.page.locator("input[name='Passwd']").first
         dashboard_reached = False
         
         for _ in range(15): # wait up to 15s for password field or dashboard
-            if await password_input.is_visible():
+            login_blocker = await self._get_login_blocker()
+            if login_blocker == "password_required":
                 break
-            if "gemini.google.com/app" in self.page.url or "gemini.google.com/prompt" in self.page.url:
+            if login_blocker == "captcha_required":
+                await self._wait_for_captcha_resolution()
+                continue
+            if await self._is_logged_in_on_current_page():
                 dashboard_reached = True
                 break
             await asyncio.sleep(1)
@@ -414,8 +460,12 @@ class GeminiClient:
 
             # Handle potential recovery options screen with multiple prompts
             for _ in range(15):  # poll up to 15 iterations (waiting for next screens)
-                # If we made it to dashboard, stop waiting entirely
-                if "gemini.google.com/app" in self.page.url or "gemini.google.com/prompt" in self.page.url:
+                login_blocker = await self._get_login_blocker()
+                if login_blocker == "captcha_required":
+                    await self._wait_for_captcha_resolution()
+                    continue
+
+                if await self._is_logged_in_on_current_page():
                     break
 
                 if "web/recoveryoptions" in self.page.url or "gds.google.com" in self.page.url:
@@ -615,10 +665,10 @@ class GeminiClient:
             safe_prompt = prompt_text.replace('\n', ' ').replace('\t', ' ')
 
             if force_json or self.force_json:
-                safe_prompt += "\n\nCRITICAL: Generate only the requested valid JSON string (no delimiter issues or double quotes in key values; it should work with json.loads. Don't include '\\u' starting emojis like \\U0001F600, but allow only decoded emojis in the response)."
+                safe_prompt += "\nReply with a valid JSON object only, no code block, no extra text."
 
             if force_text or self.force_text:
-                safe_prompt += "\n\nCRITICAL: Generate only plain text response without any special formatting or markdown."
+                safe_prompt += "\nReply in plain text. No image generation. No code block."
 
             # Input text using bananabot JS paste logic ideally, but keeping current JS paste as it matches intent
             if self.enable_paste_with_js:
@@ -1674,6 +1724,33 @@ class GeminiClient:
                         # --- Key validation with retry ---
                         required_keys = getattr(request, "required_json_keys", None)
                         if required_keys and result_dict.get("json") is not None:
+                            # Wait a moment and re-read the DOM before checking keys.
+                            # Gemini may still be streaming the tail of the response when
+                            # the stability poll fires; re-reading often gets the full JSON
+                            # without needing a full retry round-trip.
+                            await asyncio.sleep(5)
+                            try:
+                                message_elements = self.page.locator("message-content")
+                                count = await message_elements.count()
+                                if count > 0:
+                                    fresh_text = (await message_elements.nth(count - 1).evaluate("el => el.innerText") or "").strip()
+                                    if fresh_text and len(fresh_text) > len(response_text):
+                                        logger.info("json_key_check_refreshed_text", old_len=len(response_text), new_len=len(fresh_text))
+                                        response_text = fresh_text
+                                        result_dict["text"] = response_text
+                                        try:
+                                            result_dict["json"] = json.loads(response_text)
+                                        except Exception:
+                                            try:
+                                                repaired = repair_json(response_text)
+                                                result_dict["json"] = json.loads(repaired)
+                                                result_dict["text"] = repaired
+                                                response_text = repaired
+                                            except Exception:
+                                                pass
+                            except Exception as refresh_err:
+                                logger.debug("json_key_check_refresh_failed", error=str(refresh_err))
+
                             key_retry = 0
                             max_keys_retries = self.settings.max_retries if request.retry else 0
                             

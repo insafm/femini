@@ -51,9 +51,11 @@ class BrowserManager:
             await self.cleanup()
             raise
 
-    # Stable Chrome release to impersonate — keeps UA, sec-ch-ua, and full-version in sync
-    _CHROME_VERSION = "124.0.6367.207"
-    _CHROME_MAJOR = "124"
+    # Stable Chrome release to impersonate — keeps UA, sec-ch-ua, and full-version in sync.
+    # This MUST match the version seen in working browser sessions (e.g. from DevTools / curl).
+    # As of 2026-09, Chrome 152 is the active stable release.
+    _CHROME_VERSION = "152.0.7977.64"
+    _CHROME_MAJOR = "152"
 
     async def _create_context(self, credential) -> BrowserContext:
         """Create persistent browser context for a credential"""
@@ -65,27 +67,29 @@ class BrowserManager:
             headless=self.settings.headless,
             # UA must match the sec-ch-ua major version — mismatch is a red flag
             user_agent=(
-                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                f"(KHTML, like Gecko) Chrome/{self._CHROME_MAJOR}.0.0.0 Safari/537.36"
+                f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                f"(KHTML, like Gecko) Chrome/{self._CHROME_VERSION} Safari/537.36"
             ),
             ignore_https_errors=True,
             viewport={"width": 1800, "height": 850},
             # Override Chromium's own sec-ch-ua headers which expose the "Chromium" brand.
             # Real Chrome always includes the "Google Chrome" brand — its absence is detected.
+            # NOTE: The "Not?A_Brand" format (with '?') changed across Chrome versions;
+            # it must match exactly what the target Chrome major sends.
             extra_http_headers={
                 "sec-ch-ua": (
-                    f'"Google Chrome";v="{self._CHROME_MAJOR}", '
+                    f'"Not?A_Brand";v="24", '
                     f'"Chromium";v="{self._CHROME_MAJOR}", '
-                    '"Not-A.Brand";v="99"'
+                    f'"Google Chrome";v="{self._CHROME_MAJOR}"'
                 ),
                 "sec-ch-ua-full-version": f'"{self._CHROME_VERSION}"',
                 "sec-ch-ua-full-version-list": (
-                    f'"Google Chrome";v="{self._CHROME_VERSION}", '
+                    f'"Not?A_Brand";v="24.0.0.0", '
                     f'"Chromium";v="{self._CHROME_VERSION}", '
-                    '"Not-A.Brand";v="99.0.0.0"'
+                    f'"Google Chrome";v="{self._CHROME_VERSION}"'
                 ),
-                "sec-ch-ua-platform": '"Windows"',
-                "sec-ch-ua-platform-version": '"10.0.0"',
+                "sec-ch-ua-platform": '"Linux"',
+                "sec-ch-ua-platform-version": '""',
                 "sec-ch-ua-arch": '"x86"',
                 "sec-ch-ua-bitness": '"64"',
                 "sec-ch-ua-model": '""',
