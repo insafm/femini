@@ -384,7 +384,7 @@ class FeminiWatermarkRemover(WatermarkRemover):
             best_score, best_mask, best_x, best_y, best_scale = max(
                 calibrated_configs, key=lambda config: config[0]
             )
-            if best_score >= 0.25:
+            if best_score >= 0.40:
                 print(
                     f"Calibrated V2 Watermark detected: applying scale={best_scale} "
                     f"at ({best_x}, {best_y}) (correlation: {best_score:.2f})"
@@ -393,7 +393,7 @@ class FeminiWatermarkRemover(WatermarkRemover):
                     image, best_mask, best_x, best_y
                 )
 
-        if scaled_v2_configs and not calibrated_v2_masks:
+        if scaled_v2_configs:
             best_score, best_mask, best_x, best_y, best_scale = max(
                 scaled_v2_configs, key=lambda config: config[0]
             )

@@ -14,6 +14,7 @@ from json_repair import repair_json
 from playwright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
 
 from .config import Credential, Settings
+from .image_cleaner import clean_image
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -1401,7 +1402,7 @@ class GeminiClient:
                         content = base64.b64decode(b64)
                         with open(filename, 'wb') as f:
                             f.write(content)
-                        logger.info("image_downloaded_via_blob_eval", filename=filename, size=len(content))
+                        logger.info("image_downloaded_via_blob_eval", filename=filename, size=os.path.getsize(filename))
                         if return_data:
                             return filename, content
                         return filename, None
@@ -1414,7 +1415,7 @@ class GeminiClient:
                         content = await response.body()
                         with open(filename, 'wb') as f:
                             f.write(content)
-                        logger.info("image_downloaded_via_api_context", filename=filename, size=len(content))
+                        logger.info("image_downloaded_via_api_context", filename=filename, size=os.path.getsize(filename))
                         if return_data:
                             return filename, content
                         return filename, None
@@ -1630,7 +1631,13 @@ class GeminiClient:
                                 )
                             else:
                                 logger.info("image_downloaded_without_watermark_removal", path=final_path)
-                            
+
+                            # Strip metadata + apply AI-detection hardening after all
+                            # image processing is done so the watermark detector always
+                            # works on the unperturbed original pixels.
+                            if final_path and os.path.exists(final_path):
+                                clean_image(final_path)
+
                             # Read image bytes if needed for response
                             if should_return_data:
                                 try:
