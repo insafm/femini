@@ -2,11 +2,11 @@
 
 This document provides comprehensive curl examples for all Femini API endpoints.
 
-> Note: Femini automates the Gemini web app (gemini.google.com) via Playwright browser automation. It does not use an official Google AI Studio API/SDK. The Playwright worker requires one or more Google accounts with Gemini access provided via the GEMINI_CREDENTIALS environment variable.
+> Note: Femini automates both the Gemini web app (gemini.google.com) and the DeepSeek web app (chat.deepseek.com) via Playwright browser automation. It does not use official SDKs. The Playwright worker requires one or more Google accounts with access provided via the GOOGLE_CREDENTIALS environment variable.
 
-Example GEMINI_CREDENTIALS (.env single-line JSON string):
+Example GOOGLE_CREDENTIALS (.env single-line JSON string):
 ```env
-GEMINI_CREDENTIALS='[
+GOOGLE_CREDENTIALS='[
   {"email":"user@gmail.com","password":"pass","key":"account1"},
   {"email":"user2@gmail.com","password":"pass2","key":"account2"}
 ]'
@@ -141,6 +141,19 @@ curl -X POST http://localhost:12000/api/v1/submit \
     "is_image": true,
     "return_image_data": true,
     "reference_image_path": "/absolute/path/to/local/image.png"
+  }'
+```
+
+#### DeepSeek Specific Request (DeepThink & Search)
+```bash
+curl -X POST http://localhost:12000/api/v1/submit \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Analyze the latest trends in quantum computing.",
+    "is_image": false,
+    "deepthink": true,
+    "search": true,
+    "credential_key": "deepseek1"
   }'
 ```
 
@@ -304,7 +317,8 @@ curl -X GET http://localhost:12000/api/v1/result/abc123-def456-ghi789
           "use_cases": ["Enterprise applications", "Android apps", "Big data"]
         }
       ]
-    }
+    },
+    "chat_id": "optional-uuid"
   },
   "error": null
 }

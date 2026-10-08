@@ -1,24 +1,31 @@
-# Femini: Free & Unlimited Gemini AI API
+# Femini: Free & Unlimited AI API (Gemini & DeepSeek)
 
 > [!IMPORTANT]
 > **Educational & Personal Use Disclaimer**: This project is designed as an educational tool for exploring browser automation. Please note that automating web interfaces may technically bypass standard usage patterns and could conflict with a service provider's Terms of Service. We recommend using this software responsibly and for personal learning only, as the author assumes no responsibility for any account-related consequences or legal issues.
 
-Femini provides a production-ready, high-performance REST API that automates the Gemini web app (gemini.google.com) via Playwright-based browser automation. It does not use the official Google AI Studio API/SDK. Femini bypasses restrictive API quotas and costs by automating the web UI, giving you a truly **free and unlimited** way to integrate state-of-the-art AI into your applications.
+Femini provides a production-ready, high-performance REST API that automates both **Gemini** (gemini.google.com) and **DeepSeek** (chat.deepseek.com) via Playwright-based browser automation. It bypasses restrictive API quotas and costs by automating the web UIs, giving you a truly **free and unlimited** way to integrate state-of-the-art AI into your applications.
 
 ## 🌟 Why Femini?
 
-- **Unlimited Access**: No more API credits or quota limits. If you can type it in Gemini, Femini can automate it.
-- **High-Speed Automation**: Built on modern Playwright (async/await) for lightning-fast prompts and image generation.
-- **Multi-Account Scaling**: Support for multiple Google accounts with automatic load balancing.
+- **Unlimited Access**: No more API credits or quota limits. If you can type it in the UI, Femini can automate it.
+- **Dual Model Support**: Support for both Google's Gemini and DeepSeek (including DeepThink and Search features).
+- **High-Speed Automation**: Built on modern Playwright (async/await) for lightning-fast prompts and generation.
+- **Multi-Account Scaling**: Support for multiple accounts with automatic load balancing.
 - **Developer First**: Clean REST API with real-time SSE streaming and comprehensive curl examples.
 - **Privacy Focused**: All data and cookies are stored locally in your project root.
 
 ## 🔑 Key Features
 
 ### 💎 Gemini Automation
-- **Unrestricted Access**: Bypasses official API quotas and costs entirely.
 - **Image Intelligence**: Supports image generation, reference images, and multi-modal prompts.
 - **Watermark Removal**: Automatically cleans watermarks from generated images for professional use.
+
+### 🐋 DeepSeek Automation
+- **DeepThink Control**: Toggle DeepThink reasoning models on or off per request.
+- **Web Search**: Dynamically enable or disable web search per prompt.
+- **Thread Continuity**: Use `chat_id` to continue conversations in specific existing threads.
+
+### ⚙️ Universal Capabilities
 - **Adaptive Parsing**: Intelligent Markdown-to-Text conversion and auto-repairing JSON parser.
 
 ### 🏗️ Architecture & Scale
@@ -61,20 +68,23 @@ Copy the template and add your credentials:
 cp .env.example .env
 ```
 
-Edit `.env` and set your credentials. Femini automates the Gemini web app (gemini.google.com) using browser automation — you must provide one or more Google accounts that have access to Gemini.
+Edit `.env` and set your credentials. You can provide credentials for either Gemini or DeepSeek (or both).
 
 Example environment variable (single-line JSON string):
 
 ```env
-# GEMINI_CREDENTIALS should be a JSON array string. Example:
-GEMINI_CREDENTIALS='[
-  {"email":"you@example.com","password":"P@ssw0rd","key":"account1"},
-  {"email":"you2@example.com","password":"P@ssw0rd2","key":"account2"}
+# Google Credentials:
+# This applies to both Gemini and DeepSeek as both use Google Sign-in.
+GOOGLE_CREDENTIALS='[
+  {"email":"you@example.com","password":"P@ssw0rd","key":"account1"}
 ]'
+
+# Select which model to run workers for (comma-separated):
+AI_SERVICE="gemini,deepseek"
 ```
 
 Notes:
-- The env var name used by the Playwright engine is GEMINI_CREDENTIALS (see femini-playwright/src/config.py).
+- The env var name used by the Playwright engine is `GOOGLE_CREDENTIALS`.
 - Keep credentials secure and do not commit `.env` to source control.
 
 ### 3. Run with Script (Local)
@@ -96,6 +106,8 @@ curl -X POST http://localhost:12000/api/v1/submit \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "What is quantum computing?",
+    "deepthink": true,
+    "search": false,
     "download": true,
     "filename_suffix": "_quantum"
   }'

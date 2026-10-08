@@ -58,7 +58,10 @@ Content-Type: application/json
   "credential_mode": "random",
   "gemini_model": "Flash",
   "required_json_keys": ["data"],
-  "retry": true
+  "retry": true,
+  "chat_id": "optional-uuid-to-continue-chat",
+  "deepthink": true,
+  "search": false
 }
 ```
 
@@ -230,13 +233,13 @@ API_PORT=12000
 # Database Settings
 DATABASE_PATH=data/femini_api.db
 
-# Google Gemini Credentials
-# The Playwright engine expects GEMINI_CREDENTIALS as a JSON array string.
-# Example (single-line JSON string in .env):
-GEMINI_CREDENTIALS='[
-  {"email":"user@gmail.com","password":"pass","key":"account1"},
-  {"email":"user2@gmail.com","password":"pass2","key":"account2"}
+# Google Credentials (used for both Gemini and DeepSeek)
+GOOGLE_CREDENTIALS='[
+  {"email":"user@gmail.com","password":"pass","key":"account1"}
 ]'
+
+# Select which model to run workers for (comma-separated):
+AI_SERVICE="gemini,deepseek"
 
 # Credential Management
 CREDENTIAL_MODE=default
@@ -282,7 +285,7 @@ PYTHONPATH=/app
 ```
 
 Notes:
-- The Playwright engine uses the GEMINI_CREDENTIALS env var (see femini-playwright/src/config.py).
+- The Playwright engine uses the GOOGLE_CREDENTIALS env var (see femini-playwright/src/config.py).
 - Do not commit `.env` containing secrets to source control.
 
 ## Docker Deployment
@@ -305,7 +308,7 @@ services:
   femini-api:
     environment:
       - API_PORT=12000
-      - GEMINI_CREDENTIALS=[...]
+      - GOOGLE_CREDENTIALS=[...]
       - LOG_LEVEL=INFO
 ```
 

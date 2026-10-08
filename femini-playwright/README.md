@@ -1,8 +1,8 @@
 # Femini Playwright
 
-Production-ready async automation for the Gemini web app (gemini.google.com) using Playwright, featuring multiple Google credential support, concurrent processing, and Docker optimization.
+Production-ready async automation for Gemini (gemini.google.com) and DeepSeek (chat.deepseek.com) using Playwright, featuring multiple credential support, concurrent processing, and Docker optimization.
 
-> Note: Femini automates the Gemini web UI via browser automation; it does not use an official Google AI Studio API/SDK.
+> Note: Femini automates the web UIs via browser automation; it does not use official SDKs.
 
 ## 🚀 Features
 
@@ -19,7 +19,7 @@ Production-ready async automation for the Gemini web app (gemini.google.com) usi
 
 - Python 3.11+
 - Docker & Docker Compose (optional)
-- Google accounts with Gemini access
+- Accounts with Gemini or DeepSeek access
 
 ## 🛠️ Installation
 
@@ -64,18 +64,21 @@ Create a `.env` file based on `.env.example`:
 
 ```env
 # Multiple Google credentials (JSON array)
-GEMINI_CREDENTIALS='[
+GOOGLE_CREDENTIALS='[
   {
     "email": "account1@gmail.com",
     "password": "password1",
     "key": "account1"
   },
   {
-    "email": "account2@gmail.com",
-    "password": "password2",
-    "key": "account2"
+    "email": "deepseek1@example.com",
+    "password": "password1",
+    "key": "deepseek1"
   }
 ]'
+
+# Select which model to run workers for (comma-separated):
+AI_SERVICE="gemini,deepseek"
 
 # Credential Management
 - Credential selection: random, round_robin, default, least_busy
@@ -282,6 +285,8 @@ class Request:
     credential_key: Optional[str] = None
     credential_mode: Optional[str] = None
     gemini_model: Optional[str] = None
+    deepthink: bool = False
+    search: bool = False
     return_image_data: bool = False
     filename_suffix: str = ""
     save_dir: Optional[str] = None
