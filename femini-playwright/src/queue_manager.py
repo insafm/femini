@@ -34,6 +34,9 @@ class Request:
     required_json_keys: Optional[List[str]] = None
     retry_count: int = 0
     retry: bool = True
+    service: Optional[str] = None
+    deepthink: bool = False
+    search: bool = False
 
 @dataclass
 class TaskResult:
@@ -192,8 +195,12 @@ class QueueManager:
                     # Note: credential is already marked busy atomically inside get_available_credential
 
                     try:
+                        # Determine service for this request
+                        settings = get_settings()
+                        service = (request.service or settings.active_services[0]).lower().strip()
+
                         # Get context (blocks if credential is busy)
-                        context = await self.browser_mgr.get_context(credential.key)
+                        context = await self.browser_mgr.get_context(credential.key, service)
 
                         try:
                             # Process request with a hard timeout to prevent hung workers
@@ -213,15 +220,15 @@ class QueueManager:
                                 
                                 # Diagnostic screenshot and HTML dump
                                 try:
-                                    client = await self._get_or_create_client(context, credential)
+                                    client = await self._get_or_create_client(context, credential, service)
                                     await client.dump_page_content(prefix="worker_timeout")
                                 except Exception as dump_err:
                                     logger.warning("failed_to_dump_on_timeout", error=str(dump_err))
 
                                 # Restart browser context for this credential to fix future requests
                                 try:
-                                    logger.info("restarting_browser_on_timeout", credential_key=credential.key)
-                                    await self.browser_mgr.recreate_context(credential.key)
+                                    logger.info("restarting_browser_on_timeout", credential_key=credential.key, service=service)
+                                    await self.browser_mgr.recreate_context(credential.key, service)
                                     # Reset usage counter since it's a fresh context
                                     self.credential_usage[credential.key] = 0
                                 except Exception as restart_err:
@@ -342,67 +349,75 @@ class QueueManager:
 
         logger.info("worker_stopped", worker_id=worker_id)
 
-    async def _get_or_create_client(self, context, credential):
+    async def _get_or_create_client(self, context, credential, service: str):
         """Get existing client or create new one for credential"""
+        client_key = f"{service}_{credential.key}"
         async with self._client_lock:
             # Check if client exists and if its context is still valid (matches the fresh context)
-            if credential.key in self.clients:
-                client = self.clients[credential.key]
+            if client_key in self.clients:
+                client = self.clients[client_key]
                 if client.context != context:
-                    logger.info("client_context_mismatch_recreating", credential_key=credential.key)
+                    logger.info("client_context_mismatch_recreating", client_key=client_key)
                     # Context was pruned or recreated, need new client
                     try:
                         await client.cleanup()
                     except Exception:
                         pass
-                    del self.clients[credential.key]
+                    del self.clients[client_key]
 
-            if credential.key not in self.clients:
-                from .gemini_client import GeminiClient
-                
+            if client_key not in self.clients:
                 settings = get_settings()
-                client = GeminiClient(context, credential, settings)
+                if service == "deepseek":
+                    from .deepseek_client import DeepSeekClient
+                    client = DeepSeekClient(context, credential, settings)
+                else:
+                    from .gemini_client import GeminiClient
+                    client = GeminiClient(context, credential, settings)
+                
                 await client.initialize()
-                self.clients[credential.key] = client
-                logger.info("client_created_for_credential", credential_key=credential.key)
+                self.clients[client_key] = client
+                logger.info("client_created_for_credential", client_key=client_key, service=service)
             
-            return self.clients[credential.key]
+            return self.clients[client_key]
 
     async def _process_request(self, context, credential, request: Request) -> Any:
-        """Process a single request using persistent GeminiClient"""
+        """Process a single request using persistent Client"""
+        settings = get_settings()
+        service = (request.service or settings.active_services[0]).lower().strip()
+        usage_key = f"{service}_{credential.key}"
+
         # Increment usage count
-        current_usage = self.credential_usage.get(credential.key, 0) + 1
-        self.credential_usage[credential.key] = current_usage
+        current_usage = self.credential_usage.get(usage_key, 0) + 1
+        self.credential_usage[usage_key] = current_usage
         
         # Check for context recycling
-        settings = get_settings()
         if current_usage > settings.max_requests_per_context:
             logger.info("recycling_context_limit_reached", 
-                       credential_key=credential.key,
+                       usage_key=usage_key,
                        usage=current_usage,
                        limit=settings.max_requests_per_context)
             
             async with self._client_lock:
                 # Cleanup existing client if exists
-                if credential.key in self.clients:
+                if usage_key in self.clients:
                     try:
-                        await self.clients[credential.key].cleanup()
-                        del self.clients[credential.key]
+                        await self.clients[usage_key].cleanup()
+                        del self.clients[usage_key]
                     except Exception as e:
                         logger.warning("error_cleaning_client_for_recycle", error=str(e))
                 
                 # Recreate browser context
-                await self.browser_mgr.recreate_context(credential.key)
+                await self.browser_mgr.recreate_context(credential.key, service)
                 
                 # Update local context reference directly (avoid get_context which
                 # would try to re-acquire the semaphore already held by the worker)
                 context = self.browser_mgr.contexts[credential.key]
                 
                 # Reset usage counter
-                self.credential_usage[credential.key] = 0
+                self.credential_usage[usage_key] = 0
 
         # Get or create persistent client for this credential (will create new if recycled)
-        client = await self._get_or_create_client(context, credential)
+        client = await self._get_or_create_client(context, credential, service)
         
         # Process request without cleanup (client persists)
         result = await client.process_request(request)

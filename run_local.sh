@@ -28,6 +28,7 @@ export USER_DATA_BASE_DIR=$PROJECT_ROOT/user_data
 export COOKIES_BASE_DIR=$PROJECT_ROOT/cookies
 export DOWNLOAD_DIR=$PROJECT_ROOT/downloads
 export LOG_DIR=$PROJECT_ROOT/logs
+export DEEPSEEK_DOM_DIR=$PROJECT_ROOT/deepseek_dom
 export DATABASE_PATH=$PROJECT_ROOT/data/femini_api.db
 export HEADLESS=False
 
@@ -53,12 +54,13 @@ mkdir -p downloads
 mkdir -p user_data
 mkdir -p logs
 mkdir -p cookies
+mkdir -p deepseek_dom
 
 echo "Starting Femini API Server locally..."
 echo "Environment loaded from .env"
 echo "HEADLESS: $HEADLESS"
 echo "DB_PATH: $DB_PATH"
-echo "Credentials loaded: ${#GEMINI_CREDENTIALS} characters"
+echo "Credentials loaded: ${#GOOGLE_CREDENTIALS} characters"
 
 # Run the server
 cd femini-api

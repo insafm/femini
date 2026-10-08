@@ -57,9 +57,9 @@ class BrowserManager:
     _CHROME_VERSION = "152.0.7977.64"
     _CHROME_MAJOR = "152"
 
-    async def _create_context(self, credential) -> BrowserContext:
+    async def _create_context(self, credential, service: str = "gemini") -> BrowserContext:
         """Create persistent browser context for a credential"""
-        user_data_path = self.settings.get_user_data_path(credential.key)
+        user_data_path = self.settings.get_user_data_path(credential.key, service)
 
         # Use launch_persistent_context for automatic user_data persistence
         context = await self.playwright.chromium.launch_persistent_context(
@@ -125,6 +125,10 @@ class BrowserManager:
 
         # Set up context-level event handlers
         context.on("page", self._on_new_page)
+        
+        # Apply stealth to the default page that was auto-created
+        for page in context.pages:
+            await self._on_new_page(page)
 
         self.contexts[credential.key] = context
         self.last_activity[credential.key] = asyncio.get_event_loop().time()
@@ -155,6 +159,12 @@ class BrowserManager:
 
     async def _on_new_page(self, page: Page):
         """Handle new page creation — inject JS stealth patches"""
+        try:
+            from playwright_stealth import stealth_async
+            await stealth_async(page)
+        except ImportError:
+            pass
+
         await page.add_init_script("""
             // Remove the webdriver flag — present in all automated browsers by default
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
@@ -166,7 +176,7 @@ class BrowserManager:
             Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
         """)
 
-    async def get_context(self, credential_key: str) -> BrowserContext:
+    async def get_context(self, credential_key: str, service: str = "gemini") -> BrowserContext:
         """Get context for specific credential (lazy loaded)"""
         if not self._initialized:
             raise RuntimeError("BrowserManager not initialized")
@@ -182,7 +192,7 @@ class BrowserManager:
             if credential_key not in self.contexts:
                 logger.info("lazy_loading_context", credential_key=credential_key)
                 credential = next(c for c in self.credentials if c.key == credential_key)
-                await self._create_context(credential)
+                await self._create_context(credential, service)
             
             context = self.contexts.get(credential_key)
             if not context:
@@ -207,7 +217,7 @@ class BrowserManager:
             self.semaphores[credential_key].release()
             logger.debug("context_released", credential_key=credential_key)
 
-    async def recreate_context(self, credential_key: str):
+    async def recreate_context(self, credential_key: str, service: str = "gemini"):
         """Recreate context for a credential (useful for cleanup)"""
         if credential_key not in self.semaphores: # Check semaphores as contexts might be empty
              raise ValueError(f"Unknown credential key: {credential_key}")
@@ -223,13 +233,13 @@ class BrowserManager:
 
         # Find credential and recreate
         credential = next(c for c in self.credentials if c.key == credential_key)
-        await self._create_context(credential)
+        await self._create_context(credential, service)
 
         logger.info("context_recreated", credential_key=credential_key)
 
-    async def get_page(self, credential_key: str) -> Page:
+    async def get_page(self, credential_key: str, service: str = "gemini") -> Page:
         """Get a fresh page for the credential"""
-        context = await self.get_context(credential_key)
+        context = await self.get_context(credential_key, service)
         try:
             page = await context.new_page()
             return page

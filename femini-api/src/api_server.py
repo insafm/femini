@@ -298,6 +298,7 @@ async def submit_request(request: SubmitRequest):
             account_id=request.account_id,
             credential_key=request.credential_key,
             credential_mode=request.credential_mode,
+            service=request.service,
             gemini_model=request.gemini_model,
             reference_image_name=request.reference_image_name,
             reference_image_path=request.reference_image_path,
@@ -307,6 +308,8 @@ async def submit_request(request: SubmitRequest):
             remove_watermark=request.remove_watermark,
             required_json_keys=request.required_json_keys,
             retry=request.retry,
+            deepthink=request.deepthink,
+            search=request.search,
         )
         
         logger.info("SUBMITTING_TO_WORKER", 

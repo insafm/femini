@@ -13,8 +13,11 @@ class Credential(BaseModel):
 class Settings(BaseSettings):
     """Application settings loaded from environment variables"""
 
+    # Service selection
+    ai_service: str = "gemini,deepseek"
+
     # Credentials (JSON string)
-    gemini_credentials: str
+    google_credentials: str
 
     # Credential selection mode
     credential_mode: str = "random"  # random, round_robin, default, least_busy
@@ -40,9 +43,12 @@ class Settings(BaseSettings):
     database_path: str = "/app/data/femini_api.db"
     user_data_base_dir: str = "/app/user_data"
     save_responses: bool = False  # Save responses to text files in download_dir
-    cookies_base_dir: str = "/app/cookies"
     download_dir: str = "/app/downloads"
     log_dir: str = "/app/logs"
+    deepseek_dom_dir: str = "/app/deepseek_dom"
+
+    # DeepSeek settings
+    deepseek_base_url: str = "https://chat.deepseek.com"
 
     # Gemini settings
     base_url: str = "https://gemini.google.com/app"
@@ -70,7 +76,7 @@ class Settings(BaseSettings):
         "extra": "ignore"
     }
 
-    @field_validator('gemini_credentials')
+    @field_validator('google_credentials')
     @classmethod
     def parse_credentials(cls, v: str) -> List[Credential]:
         """Parse JSON string into list of Credential objects"""
@@ -78,12 +84,17 @@ class Settings(BaseSettings):
             creds_data = json.loads(v)
             return [Credential(**cred) for cred in creds_data]
         except (json.JSONDecodeError, TypeError) as e:
-            raise ValueError(f"Invalid GEMINI_CREDENTIALS format: {e}")
+            raise ValueError(f"Invalid GOOGLE_CREDENTIALS format: {e}")
 
     @property
     def credentials(self) -> List[Credential]:
         """Get parsed credentials list"""
-        return self.gemini_credentials
+        return self.google_credentials
+
+    @property
+    def active_services(self) -> List[str]:
+        """Return list of active AI services"""
+        return [s.strip().lower() for s in self.ai_service.split(",")]
 
     def _get_project_root(self) -> Path:
         """Find the project root by looking for .env file upward from CWD"""
@@ -114,11 +125,6 @@ class Settings(BaseSettings):
         return self.resolve_path(self.user_data_base_dir)
 
     @property
-    def cookies_base_path(self) -> Path:
-        """Get absolute path for cookies directory"""
-        return self.resolve_path(self.cookies_base_dir)
-
-    @property
     def download_path(self) -> Path:
         """Get absolute path for downloads directory"""
         return self.resolve_path(self.download_dir)
@@ -128,21 +134,22 @@ class Settings(BaseSettings):
         """Get absolute path for logs directory"""
         return self.resolve_path(self.log_dir)
 
-    def get_user_data_path(self, credential_key: str) -> Path:
-        """Get user data path for specific credential"""
-        return self.user_data_base_path / f"google_{credential_key}"
+    @property
+    def deepseek_dom_path(self) -> Path:
+        """Get absolute path for deepseek DOM dumps"""
+        return self.resolve_path(self.deepseek_dom_dir)
 
-    def get_cookies_path(self, credential_key: str) -> Path:
-        """Get cookies file path for specific credential"""
-        return self.cookies_base_path / f"google_cookies_{credential_key}.pkl"
+    def get_user_data_path(self, credential_key: str, service: str = "gemini") -> Path:
+        """Get user data path for specific credential (shared across services)"""
+        return self.user_data_base_path / credential_key
 
     def ensure_directories(self):
         """Ensure all required directories exist"""
         directories = [
             self.user_data_base_path,
-            self.cookies_base_path,
             self.download_path,
-            self.log_path
+            self.log_path,
+            self.deepseek_dom_path
         ]
         for directory in directories:
             directory.mkdir(parents=True, exist_ok=True)

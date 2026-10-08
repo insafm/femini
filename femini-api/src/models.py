@@ -16,6 +16,7 @@ class SubmitRequest(BaseModel):
     account_id: Optional[str] = Field(None, description="Account ID for chat")
     credential_key: Optional[str] = Field(None, description="Specific credential key to route request to")
     credential_mode: Optional[str] = Field(None, description="Override credential selection mode")
+    service: Optional[str] = Field(None, description="AI service to use: 'gemini' or 'deepseek'. Defaults to server AI_SERVICE setting.")
     gemini_model: Optional[str] = Field(None, description="Gemini model to use for this request")
     reference_image_name: Optional[str] = Field(None, description="Reference image from Google Drive")
     reference_image_path: Optional[str] = Field(None, description="Local path to reference image")
@@ -23,6 +24,8 @@ class SubmitRequest(BaseModel):
     save_dir: Optional[str] = Field(None, description="Custom directory to save downloads")
     download: bool = Field(False, description="Whether to save the response to a file (image or text)")
     remove_watermark: Optional[bool] = Field(None, description="Remove Gemini watermark; omitted uses server setting")
+    deepthink: bool = Field(False, description="Enable DeepThink mode (DeepSeek only)")
+    search: bool = Field(False, description="Enable Search mode (DeepSeek only)")
     required_json_keys: Optional[List[str]] = Field(
         None,
         description="When force_json=true, retry if these top-level keys are missing from the JSON response"
