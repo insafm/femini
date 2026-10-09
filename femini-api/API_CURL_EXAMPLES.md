@@ -151,6 +151,7 @@ curl -X POST http://localhost:12000/api/v1/submit \
   -d '{
     "prompt": "Analyze the latest trends in quantum computing.",
     "is_image": false,
+    "service": "deepseek",
     "deepthink": true,
     "search": true,
     "credential_key": "deepseek1"

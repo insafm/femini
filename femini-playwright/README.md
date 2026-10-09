@@ -284,6 +284,7 @@ class Request:
     account_id: Optional[str] = None
     credential_key: Optional[str] = None
     credential_mode: Optional[str] = None
+    service: Optional[str] = None
     gemini_model: Optional[str] = None
     deepthink: bool = False
     search: bool = False

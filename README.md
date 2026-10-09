@@ -26,11 +26,12 @@ Femini provides a production-ready, high-performance REST API that automates bot
 - **Thread Continuity**: Use `chat_id` to continue conversations in specific existing threads.
 
 ### ⚙️ Universal Capabilities
+- **Unified API**: A single, consistent REST endpoint for both Gemini and DeepSeek. Switch models instantly via the `service` parameter.
 - **Adaptive Parsing**: Intelligent Markdown-to-Text conversion and auto-repairing JSON parser.
 
 ### 🏗️ Architecture & Scale
 - **Multi-Account Load Balancing**: Spread requests across unlimited Google accounts (Random, Round-Robin, Least-Busy).
-- **Native Concurrency**: Async queue system processes multiple tasks in parallel (one per credential).
+- **Native Concurrency**: Async queue system processes multiple tasks in parallel. Can run Gemini and DeepSeek workers concurrently on the same accounts.
 - **FastAPI Core**: Modern REST API with Server-Sent Events (SSE) for real-time progress.
 - **Persistence**: SQLite database tracks every request, response, and processing time.
 
@@ -59,7 +60,7 @@ Femini provides a production-ready, high-performance REST API that automates bot
 ### 1. Prerequisites
 - Python 3.11+
 - [Optional] Docker & Docker Compose
-- One or more Google accounts with Gemini access
+- One or more Google accounts with Gemini or DeepSeek access
 
 ### 2. Configuration
 Copy the template and add your credentials:
@@ -85,6 +86,7 @@ AI_SERVICE="gemini,deepseek"
 
 Notes:
 - The env var name used by the Playwright engine is `GOOGLE_CREDENTIALS`.
+- Setting `AI_SERVICE="gemini,deepseek"` will spawn two separate Playwright workers per account (one for each service), allowing simultaneous usage of both models.
 - Keep credentials secure and do not commit `.env` to source control.
 
 ### 3. Run with Script (Local)
@@ -106,6 +108,7 @@ curl -X POST http://localhost:12000/api/v1/submit \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "What is quantum computing?",
+    "service": "deepseek",
     "deepthink": true,
     "search": false,
     "download": true,
@@ -113,7 +116,7 @@ curl -X POST http://localhost:12000/api/v1/submit \
   }'
 ```
 
-For more comprehensive examples, see [API_CURL_EXAMPLES.md](femini-api/API_CURL_EXAMPLES.md).
+For more comprehensive examples, including Python and JavaScript clients, see [API_CURL_EXAMPLES.md](femini-api/API_CURL_EXAMPLES.md) and the [API Details](femini-api/README.md).
 
 ## 📄 Documentation
 
@@ -121,6 +124,6 @@ For more comprehensive examples, see [API_CURL_EXAMPLES.md](femini-api/API_CURL_
 - [Femini Playwright Library](femini-playwright/README.md)
 - [API Examples](femini-api/API_CURL_EXAMPLES.md)
 
-## � License
+## 📜 License
 
 This project is for **educational and personal use only**. Commercial use is strictly prohibited. See the [LICENSE](LICENSE) file for the full terms and conditions.

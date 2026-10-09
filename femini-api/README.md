@@ -59,6 +59,7 @@ Content-Type: application/json
   "gemini_model": "Flash",
   "required_json_keys": ["data"],
   "retry": true,
+  "service": "deepseek",
   "chat_id": "optional-uuid-to-continue-chat",
   "deepthink": true,
   "search": false
