@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent / "femini-playwright"))
 from src.femini_watermark_remover import process_image_custom
 from gemini_watermark_remover.watermark_remover import WatermarkSize
+from src.image_cleaner import clean_image
 
 def main():
     parser = argparse.ArgumentParser(description="Manually remove Gemini watermark using robust OpenCV inpainting.")
@@ -14,6 +15,7 @@ def main():
     parser.add_argument("--output", "-o", help="Path to save the output image. If not provided, saves as <original_name>_cleaned.png")
     parser.add_argument("--size", "-s", choices=["small", "large", "auto"], default="auto", help="Force watermark size (small, large, or auto). Default is auto.")
     parser.add_argument("--margin", "-m", type=int, default=None, help="Force a specific margin (e.g., 64). Overrides auto-detection if size is also set.")
+    parser.add_argument("--clean", "-c", action="store_true", help="Apply image cleaner functionality to remove AI detection artifacts.")
     
     args = parser.parse_args()
 
@@ -46,6 +48,12 @@ def main():
     
     if success:
         print(f"\nSuccess! Watermark removed and saved to:\n{output_path}")
+        if args.clean:
+            print("Applying image cleaner...")
+            if clean_image(str(output_path)):
+                print("Image cleaning successful!")
+            else:
+                print("Failed to clean the image.")
     else:
         print("\nFailed to process the image.")
 
