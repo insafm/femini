@@ -525,9 +525,18 @@ class GeminiClient:
 
             logger.info("switching_model", from_model=current_model_label, to_model=target_model)
             
-            # Click to open menu
+            # Click to open menu (if an existing overlay absorbed the first click, click once more)
             await button.click()
-            menu_locator = self.page.locator(".cdk-overlay-pane gem-menu, .cdk-overlay-pane [role='menu'], gem-menu[data-visible='true']").last
+            await asyncio.sleep(0.3)
+            if await button.get_attribute("aria-expanded") != "true":
+                await button.click()
+
+            aria_controls = await button.get_attribute("aria-controls")
+            if aria_controls:
+                menu_locator = self.page.locator(f"#{aria_controls}").first
+            else:
+                menu_locator = self.page.locator(".cdk-overlay-pane gem-menu[data-visible='true'], .cdk-overlay-pane [role='menu']").last
+
             try:
                 await menu_locator.wait_for(state="visible", timeout=3000)
             except PlaywrightTimeoutError:
@@ -1159,7 +1168,7 @@ class GeminiClient:
             self.generation_in_progress = False
             self.is_last_response_image = True
 
-    async def set_as_image(self, enable: bool = True, reference_starred_drive_image_name: Optional[str] = None, reference_image_path: Optional[str] = None):
+    async def set_as_image(self, enable: bool = True, reference_starred_drive_image_name: Optional[str] = None, reference_image_path: Optional[str] = None, aspect_ratio: Optional[str] = None):
         """Set the input mode to image or text"""
         await self.wait_for_completion()
         self.is_image = enable
@@ -1313,11 +1322,77 @@ class GeminiClient:
                 # Fallback: click via aria-label matching the zero-state card button
                 await self.page.locator("button[aria-label*='Create image']").first.click()
 
+        if enable and aspect_ratio:
+            await self.select_aspect_ratio(aspect_ratio)
+
+    async def select_aspect_ratio(self, aspect_ratio: str):
+        """Select the desired aspect ratio from the input-companion chip menu."""
+        target_ratio = aspect_ratio.strip()
+        if not target_ratio:
+            return
+
+        try:
+            chip_btn = self.page.locator(
+                "input-companion-chip button[aria-label*='Aspect ratio'], "
+                "input-companion-chip button:has-text('Aspect ratio'), "
+                "input-companion-chip button:has(mat-icon[fonticon='aspect_ratio']), "
+                "input-companion-chip button:has(mat-icon[fonticon^='crop_'])"
+            ).first
+            await chip_btn.wait_for(state="visible", timeout=5000)
+        except Exception:
+            logger.warning("aspect_ratio_chip_not_visible", aspect_ratio=target_ratio)
+            return
+
+        try:
+            aria_label = (await chip_btn.get_attribute("aria-label") or "").strip()
+            current_text_el = chip_btn.locator(".gds-body-s").first
+            current_text = (await current_text_el.text_content() or "").strip() if await current_text_el.is_visible(timeout=300) else ""
+
+            if current_text == target_ratio or aria_label.endswith(target_ratio):
+                logger.info("aspect_ratio_already_selected", aspect_ratio=target_ratio)
+                return
+
+            await chip_btn.click()
+            menu = self.page.locator(".cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']").last
+            await menu.wait_for(state="visible", timeout=3000)
+
+            items = await menu.locator("[role='menuitem'], [role='menuitemradio'], button.mat-mdc-menu-item, gem-menu-item").all()
+            available_options = []
+            matched_item = None
+            for item in items:
+                text = (await item.text_content() or "").strip()
+                if text:
+                    available_options.append(text)
+                    tokens = text.split()
+                    if target_ratio in tokens or text.startswith(target_ratio):
+                        matched_item = item
+                        break
+                    if target_ratio in text and matched_item is None:
+                        matched_item = item
+
+            if matched_item and await matched_item.is_visible():
+                await matched_item.click()
+                logger.info("aspect_ratio_selected", aspect_ratio=target_ratio)
+                await asyncio.sleep(0.5)
+            else:
+                logger.warning("aspect_ratio_not_found_in_menu", aspect_ratio=target_ratio, available=available_options)
+                await self.page.keyboard.press("Escape")
+        except Exception as e:
+            logger.warning("error_selecting_aspect_ratio", aspect_ratio=target_ratio, error=str(e))
+            try:
+                await self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+
 
     async def deselect_as_image(self):
         """Deselect image input mode"""
         try:
-            deselect_btn = self.page.locator("button[aria-label='Deselect Create image']").first
+            deselect_btn = self.page.locator(
+                "gem-button[data-test-id='deselect-drawer-item-gem-button'] button, "
+                "button[aria-label='Deselect Images'], "
+                "button[aria-label='Deselect Create image']"
+            ).first
             if await deselect_btn.is_visible():
                 await deselect_btn.click()
                 self.is_image = False
@@ -1583,7 +1658,12 @@ class GeminiClient:
 
             # Handle image mode
             if request.is_image:
-                await self.set_as_image(True, request.reference_image_name, request.reference_image_path)
+                await self.set_as_image(
+                    True,
+                    request.reference_image_name,
+                    request.reference_image_path,
+                    aspect_ratio=getattr(request, "aspect_ratio", None),
+                )
             elif self.is_last_response_image:
                 logger.info("deselecting_as_image")
                 await self.deselect_as_image()

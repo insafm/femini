@@ -30,6 +30,7 @@ class Request:
     save_dir: Optional[str] = None
     download: bool = False
     remove_watermark: Optional[bool] = None
+    aspect_ratio: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
     required_json_keys: Optional[List[str]] = None
     retry_count: int = 0

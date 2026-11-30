@@ -306,6 +306,7 @@ async def submit_request(request: SubmitRequest):
             save_dir=request.save_dir,
             download=request.download,
             remove_watermark=request.remove_watermark,
+            aspect_ratio=request.aspect_ratio,
             required_json_keys=request.required_json_keys,
             retry=request.retry,
             deepthink=request.deepthink,

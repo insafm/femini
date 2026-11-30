@@ -24,6 +24,7 @@ class SubmitRequest(BaseModel):
     save_dir: Optional[str] = Field(None, description="Custom directory to save downloads")
     download: bool = Field(False, description="Whether to save the response to a file (image or text)")
     remove_watermark: Optional[bool] = Field(None, description="Remove Gemini watermark; omitted uses server setting")
+    aspect_ratio: Optional[str] = Field(None, description="Aspect ratio for image generation (e.g., '3:4', '9:16', '1:1', '16:9')")
     deepthink: bool = Field(False, description="Enable DeepThink mode (DeepSeek only)")
     search: bool = Field(False, description="Enable Search mode (DeepSeek only)")
     required_json_keys: Optional[List[str]] = Field(
