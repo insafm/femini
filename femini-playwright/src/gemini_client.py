@@ -509,13 +509,17 @@ class GeminiClient:
                 return
 
             # Check if currently selected model is already the target
-            current_model_label = (await button.text_content() or "").strip()
+            picker_text_el = button.locator(".picker-primary-text").first
+            if await picker_text_el.is_visible(timeout=500):
+                current_model_label = (await picker_text_el.text_content() or "").strip()
+            else:
+                current_model_label = (await button.text_content() or "").strip()
             
             if current_model_label.lower() == target_model.lower():
                 logger.info("model_already_selected", model=target_model)
                 return
                 
-            if target_model.lower().endswith(current_model_label.lower()):
+            if target_model.lower().endswith(current_model_label.lower()) and current_model_label:
                 logger.info("model_already_selected_by_suffix", current=current_model_label, target=target_model)
                 return
 
@@ -523,39 +527,48 @@ class GeminiClient:
             
             # Click to open menu
             await button.click()
-            await asyncio.sleep(1)
+            menu_locator = self.page.locator(".cdk-overlay-pane gem-menu, .cdk-overlay-pane [role='menu'], gem-menu[data-visible='true']").last
+            try:
+                await menu_locator.wait_for(state="visible", timeout=3000)
+            except PlaywrightTimeoutError:
+                await asyncio.sleep(1)
 
-            # Find menu items
-            menu_items = await self.page.locator("gem-menu-item, mat-menu-item, [role='menuitem']").all()
+            # Find menu items inside the opened menu (fallback to page-wide if needed)
+            if await menu_locator.is_visible(timeout=500):
+                menu_items = await menu_locator.locator("gem-menu-item, mat-menu-item, [role='menuitem'], [role='menuitemradio']").all()
+            else:
+                menu_items = await self.page.locator("gem-menu-item, mat-menu-item, [role='menuitem'], [role='menuitemradio']").all()
 
-            target_item = None
-            
-            # Try to find exact match or ends with first
-            for item in menu_items:
+            async def _get_item_label(item: Locator) -> str:
                 label_el = item.locator(".label").first
-                if await label_el.is_visible(timeout=500):
-                    item_text = (await label_el.text_content() or "").strip()
-                else:
-                    item_text = (await item.text_content() or "").strip()
-                    
-                if item_text.lower() == target_model.lower():
-                    target_item = item
-                    break
-                elif item_text.lower().endswith(target_model.lower()):
-                    target_item = item
-                    break
-            
-            # Fallback to contains
-            if not target_item:
-                for item in menu_items:
-                    label_el = item.locator(".label").first
-                    if await label_el.is_visible(timeout=500):
-                        item_text = (await label_el.text_content() or "").strip()
-                    else:
-                        item_text = (await item.text_content() or "").strip()
-                        
-                    if target_model.lower() in item_text.lower() or item_text.lower() in target_model.lower():
-                        target_item = item
+                if await label_el.is_visible(timeout=300):
+                    return (await label_el.text_content() or "").strip()
+                return (await item.text_content() or "").strip()
+
+            item_entries = []
+            for item in menu_items:
+                item_text = await _get_item_label(item)
+                if item_text:
+                    item_entries.append((item, item_text))
+
+            def _find_matching_item(candidate_name: str):
+                cand_lower = candidate_name.lower()
+                for item, item_text in item_entries:
+                    if item_text.lower() == cand_lower or item_text.lower().endswith(cand_lower):
+                        return item
+                for item, item_text in item_entries:
+                    if cand_lower in item_text.lower() or item_text.lower() in cand_lower:
+                        return item
+                return None
+
+            target_item = _find_matching_item(target_model)
+
+            # Alias fallback when Gemini renames models (e.g. Flash -> Fast / Auto)
+            if not target_item and target_model.lower() == "flash":
+                for alias in ("Fast", "Auto"):
+                    target_item = _find_matching_item(alias)
+                    if target_item:
+                        logger.info("model_matched_via_alias", requested=target_model, matched_alias=alias)
                         break
             
             if target_item and await target_item.is_visible():
@@ -574,7 +587,11 @@ class GeminiClient:
                 logger.info("model_switched_successfully", model=target_model)
                 await asyncio.sleep(2)
             else:
-                logger.warning("target_model_not_found_in_list", model=target_model)
+                logger.warning(
+                    "target_model_not_found_in_list",
+                    model=target_model,
+                    available_models=[text for _, text in item_entries],
+                )
                 await self.page.keyboard.press("Escape")
                 
         except Exception as e:
@@ -1170,7 +1187,11 @@ class GeminiClient:
                     uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
                     await uploader_btn.click()
 
-                    drive_uploader = self.page.locator("button[data-test-id='uploader-drive-button'], drive-uploader").first
+                    drive_uploader = self.page.locator(
+                        "//button[@data-test-id='uploader-drive-button']"
+                        " | //drive-uploader"
+                        " | //gem-menu-item[.//span[contains(normalize-space(.), 'Add from Drive')]]"
+                    ).first
                     await drive_uploader.wait_for(state="visible", timeout=10000)
                     await drive_uploader.click()
                     await asyncio.sleep(2)
@@ -1240,31 +1261,37 @@ class GeminiClient:
             # Wait, if we did drive upload, we probably don't need to do "Create image" because the prompt handles it? No, set_as_image sets the tool.)
             # Actually we should click the Upload and tools button to open the menu.
             uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
-            try:
-                await uploader_btn.click()
-                await asyncio.sleep(1)
-            except Exception as e:
-                logger.warning("failed_to_click_uploader_btn", error=str(e))
             
-            # Robust XPath from bananabot2.py
-            create_images_selector = "//toolbox-drawer-item//div[contains(text(), 'Create image')]/ancestor::button"
+            # Support both new gem-menu-item UI and legacy toolbox-drawer-item UI
+            create_images_selector = (
+                "//gem-menu-item[.//span[contains(normalize-space(.), 'Create image')]]"
+                " | //toolbox-drawer-item//div[contains(text(), 'Create image')]/ancestor::button"
+            )
             create_images_btn = self.page.locator(create_images_selector).first
 
-            # Retry loop for clicking
-            drawer_opened = False
-            for attempt in range(3):
+            # Only click uploader_btn if the menu is not already open (e.g. after file upload)
+            drawer_opened = await create_images_btn.is_visible(timeout=500)
+            if not drawer_opened:
                 try:
-                    if await create_images_btn.is_visible(timeout=5000):
-                        drawer_opened = True
-                        break
-                    else:
-                        logger.warning("create_images_btn_not_visible_retrying", attempt=attempt)
-                        # Maybe the menu closed, try opening it again
-                        await uploader_btn.click()
-                        await asyncio.sleep(1)
-                except Exception as e:
-                    logger.warning("error_finding_create_image_btn", attempt=attempt, error=str(e))
+                    await uploader_btn.click()
                     await asyncio.sleep(1)
+                except Exception as e:
+                    logger.warning("failed_to_click_uploader_btn", error=str(e))
+
+                # Retry loop for opening menu
+                for attempt in range(3):
+                    try:
+                        if await create_images_btn.is_visible(timeout=5000):
+                            drawer_opened = True
+                            break
+                        else:
+                            logger.warning("create_images_btn_not_visible_retrying", attempt=attempt)
+                            # Maybe the menu closed, try opening it again
+                            await uploader_btn.click()
+                            await asyncio.sleep(1)
+                    except Exception as e:
+                        logger.warning("error_finding_create_image_btn", attempt=attempt, error=str(e))
+                        await asyncio.sleep(1)
 
             if not drawer_opened:
                 logger.error("failed_to_open_toolbox_drawer_after_retries")
