@@ -308,6 +308,35 @@ class GeminiClient:
             logger.warning("error_checking_login_status", error=str(e))
             return False
 
+    async def _dismiss_blocking_overlay(self):
+        """Dismiss any Angular CDK overlay backdrop (e.g. discovery tooltips) blocking clicks."""
+        backdrop = self.page.locator(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing").first
+        tooltip = self.page.locator("gem-discovery-tooltip").first
+        try:
+            has_backdrop = await backdrop.is_visible(timeout=300)
+            has_tooltip = await tooltip.is_visible(timeout=300) if not has_backdrop else False
+            if not (has_backdrop or has_tooltip):
+                return
+
+            logger.info("dismissing_blocking_overlay", has_backdrop=has_backdrop, has_tooltip=has_tooltip)
+            await self.page.keyboard.press("Escape")
+            await asyncio.sleep(0.3)
+
+            if await backdrop.is_visible(timeout=300):
+                await backdrop.click(force=True)
+                await asyncio.sleep(0.3)
+        except Exception as e:
+            logger.debug("error_dismissing_blocking_overlay", error=str(e))
+
+    async def _click_uploader_button(self, uploader_btn: Locator):
+        """Dismiss any blocking overlay/tooltip and click the Upload and tools button."""
+        await self._dismiss_blocking_overlay()
+        try:
+            await uploader_btn.click(timeout=15000)
+        except PlaywrightTimeoutError:
+            await self._dismiss_blocking_overlay()
+            await uploader_btn.click(timeout=15000)
+
     async def close_popups(self):
         """Close any popups if present"""
         popup_selectors = [
@@ -324,6 +353,8 @@ class GeminiClient:
                     await asyncio.sleep(0.5)
             except Exception:
                 pass
+
+        await self._dismiss_blocking_overlay()
 
     # Error phrases that indicate a transient server/network rejection by Gemini
     _TRANSIENT_ERROR_PHRASES = [
@@ -1179,7 +1210,7 @@ class GeminiClient:
             
             try:
                 uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
-                await uploader_btn.click()
+                await self._click_uploader_button(uploader_btn)
                 await asyncio.sleep(1)
             except Exception as e:
                 logger.warning("failed_to_click_uploader_btn", error=str(e))
@@ -1194,7 +1225,7 @@ class GeminiClient:
             for attempt in range(3):
                 try:
                     uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
-                    await uploader_btn.click()
+                    await self._click_uploader_button(uploader_btn)
 
                     drive_uploader = self.page.locator(
                         "//button[@data-test-id='uploader-drive-button']"
@@ -1282,7 +1313,7 @@ class GeminiClient:
             drawer_opened = await create_images_btn.is_visible(timeout=500)
             if not drawer_opened:
                 try:
-                    await uploader_btn.click()
+                    await self._click_uploader_button(uploader_btn)
                     await asyncio.sleep(1)
                 except Exception as e:
                     logger.warning("failed_to_click_uploader_btn", error=str(e))
@@ -1296,7 +1327,7 @@ class GeminiClient:
                         else:
                             logger.warning("create_images_btn_not_visible_retrying", attempt=attempt)
                             # Maybe the menu closed, try opening it again
-                            await uploader_btn.click()
+                            await self._click_uploader_button(uploader_btn)
                             await asyncio.sleep(1)
                     except Exception as e:
                         logger.warning("error_finding_create_image_btn", attempt=attempt, error=str(e))
