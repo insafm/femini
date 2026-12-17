@@ -59,18 +59,33 @@ class FeminiWatermarkRemover(WatermarkRemover):
 
     def remove_watermark_from_region(self, image_region: np.ndarray, alpha_map: np.ndarray) -> np.ndarray:
         """
-        Override the base class alpha blending with OpenCV inpainting
-        to prevent color artifacts and seamlessly blend the watermark region.
+        Apply reverse alpha blending with automatic alpha-scale estimation
+        so both standard and lower-opacity watermarks are cleanly subtracted
+        without inpainting blur.
         """
-        # Create a binary mask from the alpha map
-        mask = (alpha_map > 0.05).astype(np.uint8) * 255
-        
-        # Dilate mask slightly to cover the edges fully
-        kernel = np.ones((3,3), np.uint8)
-        mask = cv2.dilate(mask, kernel, iterations=1)
-        
-        # Use cv2.inpaint to fill the region based on surrounding pixels
-        return cv2.inpaint(image_region, mask, 3, cv2.INPAINT_TELEA)
+        alpha = alpha_map.astype(np.float32)
+        if alpha.shape[:2] != image_region.shape[:2]:
+            alpha = cv2.resize(
+                alpha,
+                (image_region.shape[1], image_region.shape[0]),
+                interpolation=cv2.INTER_LINEAR,
+            )
+
+        region_f = image_region.astype(np.float32)
+
+        def tv_l1(k: float) -> float:
+            a = np.clip(alpha * k, 0.0, self.max_alpha)[:, :, None]
+            restored = (region_f - a * self.logo_value) / (1.0 - a)
+            gray = 0.114 * restored[:, :, 0] + 0.587 * restored[:, :, 1] + 0.299 * restored[:, :, 2]
+            return float(np.abs(np.diff(gray, axis=0)).sum() + np.abs(np.diff(gray, axis=1)).sum())
+
+        coarse = np.linspace(0.3, 1.2, 19)
+        k_best = float(min(coarse, key=tv_l1))
+        fine = np.linspace(max(0.3, k_best - 0.05), min(1.2, k_best + 0.05), 11)
+        k_best = float(min(fine, key=tv_l1))
+        alpha = np.clip(alpha * k_best, 0.0, self.max_alpha)
+
+        return super().remove_watermark_from_region(image_region, alpha)
 
     def _load_v2_mask(self) -> Optional[np.ndarray]:
         if hasattr(self, '_v2_mask'):
@@ -187,7 +202,9 @@ class FeminiWatermarkRemover(WatermarkRemover):
         calibrated_v2_masks = self._load_calibrated_v2_masks()
         v2_w, v2_h = 24, 24
         scaled_v2_configs = []
+        free_scaled_v2_configs = []
         calibrated_configs = []
+        free_calibrated_configs = []
         if v2_mask is not None:
             # Check margins 48 and 49
             for test_margin in [48, 49]:
@@ -240,7 +257,7 @@ class FeminiWatermarkRemover(WatermarkRemover):
                 match = cv2.matchTemplate(search_region, mask_highpass, cv2.TM_CCOEFF_NORMED)
                 _, score, _, location = cv2.minMaxLoc(match)
                 if np.isfinite(score):
-                    scaled_v2_configs.append((
+                    free_scaled_v2_configs.append((
                         float(score),
                         scaled_mask / 255.0,
                         location[0],
@@ -257,7 +274,7 @@ class FeminiWatermarkRemover(WatermarkRemover):
                 match = cv2.matchTemplate(search_region, mask_highpass, cv2.TM_CCOEFF_NORMED)
                 _, score, _, location = cv2.minMaxLoc(match)
                 if np.isfinite(score):
-                    calibrated_configs.append((
+                    free_calibrated_configs.append((
                         float(score),
                         calibrated_mask,
                         location[0],
@@ -397,9 +414,6 @@ class FeminiWatermarkRemover(WatermarkRemover):
             best_score, best_mask, best_x, best_y, best_scale = max(
                 scaled_v2_configs, key=lambda config: config[0]
             )
-            # Arbitrary-position matches need a stronger score than the
-            # proportional-position checks to avoid mistaking scene texture
-            # for the watermark.
             if best_score >= 0.40:
                 print(
                     f"Scaled V2 Watermark detected: applying scale={best_scale} "
@@ -425,6 +439,42 @@ class FeminiWatermarkRemover(WatermarkRemover):
         if valid_configs:
             valid_configs.sort(reverse=True, key=lambda x: x[0])
             return apply_config(*valid_configs[0], is_fallback=False)
+
+        # 3. Arbitrary-position matches need a stronger score than the
+        # proportional-position checks to avoid mistaking scene texture
+        # for the watermark.
+        if free_calibrated_configs:
+            best_score, best_mask, best_x, best_y, best_scale = max(
+                free_calibrated_configs, key=lambda config: config[0]
+            )
+            if best_score >= 0.60:
+                print(
+                    f"Calibrated V2 Watermark detected: applying scale={best_scale} "
+                    f"at ({best_x}, {best_y}) (correlation: {best_score:.2f})"
+                )
+                return self._remove_calibrated_watermark(
+                    image, best_mask, best_x, best_y
+                )
+
+        if free_scaled_v2_configs:
+            best_score, best_mask, best_x, best_y, best_scale = max(
+                free_scaled_v2_configs, key=lambda config: config[0]
+            )
+            if best_score >= 0.60:
+                print(
+                    f"Scaled V2 Watermark detected: applying scale={best_scale} "
+                    f"at ({best_x}, {best_y}) (correlation: {best_score:.2f})"
+                )
+                roi = image[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]]
+                mask_3ch = np.stack([best_mask] * 3, axis=-1)
+                restored = (roi.astype(np.float32) - 255.0 * mask_3ch) / np.clip(
+                    1.0 - mask_3ch, 0.001, 1.0
+                )
+                result = image.copy()
+                result[best_y:best_y+best_mask.shape[0], best_x:best_x+best_mask.shape[1]] = np.clip(
+                    restored, 0, 255
+                ).astype(np.uint8)
+                return result
             
         # 3. Do not edit unrelated pixels when no confident watermark match exists.
         if all_configs:

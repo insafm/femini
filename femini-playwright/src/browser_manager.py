@@ -51,11 +51,19 @@ class BrowserManager:
             await self.cleanup()
             raise
 
-    # Stable Chrome release to impersonate — keeps UA, sec-ch-ua, and full-version in sync.
-    # This MUST match the version seen in working browser sessions (e.g. from DevTools / curl).
-    # As of 2026-09, Chrome 152 is the active stable release.
-    _CHROME_VERSION = "152.0.7977.64"
-    _CHROME_MAJOR = "152"
+    # Match the installed Playwright Chromium version so User-Agent, sec-ch-ua,
+    # navigator.userAgentData, and the binary/TLS fingerprint all agree.
+    _CHROME_VERSION = "145.0.7632.6"
+    _CHROME_MAJOR = "145"
+    _USER_AGENT = (
+        f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        f"(KHTML, like Gecko) Chrome/{_CHROME_VERSION} Safari/537.36"
+    )
+    _SEC_CH_UA = (
+        f'"Not?A_Brand";v="24", '
+        f'"Chromium";v="{_CHROME_MAJOR}", '
+        f'"Google Chrome";v="{_CHROME_MAJOR}"'
+    )
 
     async def _create_context(self, credential, service: str = "gemini") -> BrowserContext:
         """Create persistent browser context for a credential"""
@@ -66,10 +74,7 @@ class BrowserManager:
             user_data_dir=str(user_data_path),
             headless=self.settings.headless,
             # UA must match the sec-ch-ua major version — mismatch is a red flag
-            user_agent=(
-                f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                f"(KHTML, like Gecko) Chrome/{self._CHROME_VERSION} Safari/537.36"
-            ),
+            user_agent=self._USER_AGENT,
             ignore_https_errors=True,
             viewport={"width": 1800, "height": 850},
             # Override Chromium's own sec-ch-ua headers which expose the "Chromium" brand.
@@ -77,11 +82,7 @@ class BrowserManager:
             # NOTE: The "Not?A_Brand" format (with '?') changed across Chrome versions;
             # it must match exactly what the target Chrome major sends.
             extra_http_headers={
-                "sec-ch-ua": (
-                    f'"Not?A_Brand";v="24", '
-                    f'"Chromium";v="{self._CHROME_MAJOR}", '
-                    f'"Google Chrome";v="{self._CHROME_MAJOR}"'
-                ),
+                "sec-ch-ua": self._SEC_CH_UA,
                 "sec-ch-ua-full-version": f'"{self._CHROME_VERSION}"',
                 "sec-ch-ua-full-version-list": (
                     f'"Not?A_Brand";v="24.0.0.0", '
@@ -159,22 +160,29 @@ class BrowserManager:
 
     async def _on_new_page(self, page: Page):
         """Handle new page creation — inject JS stealth patches"""
+        stealth_applied = False
         try:
-            from playwright_stealth import stealth_async
-            await stealth_async(page)
+            from playwright_stealth import Stealth
+            stealth = Stealth(
+                navigator_platform_override="Linux x86_64",
+                navigator_user_agent_override=self._USER_AGENT,
+                navigator_languages_override=("en-US", "en"),
+                sec_ch_ua_override=self._SEC_CH_UA,
+            )
+            await stealth.apply_stealth_async(page)
+            stealth_applied = True
         except ImportError:
             pass
 
-        await page.add_init_script("""
-            // Remove the webdriver flag — present in all automated browsers by default
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            // Make navigator.chrome truthy so pages don't detect "not-Chrome"
-            if (!window.chrome) window.chrome = { runtime: {} };
-            // Spoof a non-empty plugins list (automation browsers have 0 plugins)
-            Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
-            // Consistent language
-            Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-        """)
+        if not stealth_applied:
+            await page.add_init_script("""
+                // Remove the webdriver flag — present in all automated browsers by default
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                // Make navigator.chrome truthy so pages don't detect "not-Chrome"
+                if (!window.chrome) window.chrome = { runtime: {} };
+                // Consistent language
+                Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
+            """)
 
     async def get_context(self, credential_key: str, service: str = "gemini") -> BrowserContext:
         """Get context for specific credential (lazy loaded)"""

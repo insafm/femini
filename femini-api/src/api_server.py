@@ -277,6 +277,7 @@ async def submit_request(request: SubmitRequest):
             credential_key=request.credential_key,
             reference_image_name=request.reference_image_name,
             reference_image_path=request.reference_image_path,
+            reference_image_url=request.reference_image_url,
             filename_suffix=request.filename_suffix,
             save_dir=request.save_dir,
             download=request.download
@@ -302,6 +303,7 @@ async def submit_request(request: SubmitRequest):
             gemini_model=request.gemini_model,
             reference_image_name=request.reference_image_name,
             reference_image_path=request.reference_image_path,
+            reference_image_url=request.reference_image_url,
             filename_suffix=request.filename_suffix,
             save_dir=request.save_dir,
             download=request.download,
@@ -461,6 +463,10 @@ async def get_status(task_id: str):
                 status=request_data["status"],
                 has_credential=bool(request_data.get("credential_key")))
     
+    result = None
+    if request_data.get("result_json"):
+        result = json.loads(request_data["result_json"])
+
     return StatusResponse(
         task_id=task_id,
         status=request_data["status"],
@@ -468,6 +474,7 @@ async def get_status(task_id: str):
         updated_at=request_data["updated_at"],
         credential_key=request_data.get("credential_key"),
         processing_time=request_data.get("processing_time"),
+        result=result,
         error=request_data.get("error")
     )
 

@@ -4,10 +4,13 @@ import json
 import re
 import os
 import base64
+import hashlib
 import shutil
 import traceback
 from typing import Optional, Dict, Any, Tuple, List
 from pathlib import Path
+from urllib.parse import urlparse
+import aiohttp
 import cv2
 import numpy as np
 from json_repair import repair_json
@@ -35,6 +38,8 @@ class GeminiClient:
         self.generation_in_progress = False
         self.generated_images: List[str] = []
         self.is_image = False
+        self.aspect_ratio = None
+        self.last_image_alt: Optional[str] = None
         self.reference_starred_drive_image_name: Optional[str] = None
         self.reference_image_path: Optional[str] = None
         self.force_json = False
@@ -215,7 +220,7 @@ class GeminiClient:
         try:
             await self.page.wait_for_function(
                 """() => {
-                    const editor = document.querySelector("rich-textarea div.ql-editor");
+                    const editor = document.querySelector("div[data-test-id='prompt-input'][contenteditable='true'], rich-textarea div.ql-editor");
                     const signIn = Array.from(document.querySelectorAll("button, a"))
                         .some(element => element.offsetParent !== null &&
                             element.textContent.trim().toLowerCase() === "sign in");
@@ -293,7 +298,7 @@ class GeminiClient:
 
             # Double-check: look for a known logged-in element (the chat editor)
             try:
-                editor = self.page.locator("rich-textarea div.ql-editor").first
+                editor = self.page.locator(self._EDITOR_SELECTOR).first
                 if await editor.is_visible(timeout=3000):
                     logger.debug("editor_found_confirming_logged_in")
                     return True
@@ -327,6 +332,23 @@ class GeminiClient:
                 await asyncio.sleep(0.3)
         except Exception as e:
             logger.debug("error_dismissing_blocking_overlay", error=str(e))
+
+    _EDITOR_SELECTOR = (
+        "div[data-test-id='prompt-input'][contenteditable='true'], "
+        "rich-textarea div.ql-editor"
+    )
+    _SEND_BTN_SELECTOR = (
+        "button[data-test-id='send-button'], "
+        "[data-test-id='send-button-container'] button[aria-label*='Send']"
+    )
+    _UPLOADER_BTN_SELECTOR = (
+        "button[aria-label='Open input menu to select tools and upload types'], "
+        "button[aria-label='Upload and tools'], "
+        "button[aria-label='Upload & tools'], "
+        "uploader"
+    )
+    _MESSAGE_SELECTOR = "section[data-test-id='model-response'], message-content"
+    _GENERATED_IMAGE_SELECTOR = "div[data-testid='image-media-container'] img, generated-image img"
 
     async def _click_uploader_button(self, uploader_btn: Locator):
         """Dismiss any blocking overlay/tooltip and click the Upload and tools button."""
@@ -648,11 +670,10 @@ class GeminiClient:
 
     async def get_editor(self) -> Locator:
         """
-        Get the text editor element.
-        Ported from bananabot2.py: uses strict 'rich-textarea div.ql-editor'
+        Get the text editor element (supports both Lexical prompt-input and legacy Quill ql-editor).
         If not found on the first attempt, reload the page and retry once.
         """
-        selector = "rich-textarea div.ql-editor"
+        selector = self._EDITOR_SELECTOR
         timeouts = [10000, 15000]
 
         for attempt, timeout in enumerate(timeouts):
@@ -672,7 +693,12 @@ class GeminiClient:
         raise RuntimeError("Could not find text editor element")
 
     async def paste_with_js(self, editor: Locator, text: str):
-        """Paste text using JavaScript"""
+        """Paste text using JavaScript (or fill() on Lexical editors)."""
+        is_lexical = await editor.evaluate("el => el.getAttribute('data-lexical-editor') === 'true'")
+        if is_lexical:
+            await editor.fill(text)
+            return
+
         await editor.evaluate("""
             (element, text) => {
                 element.textContent = text;
@@ -722,6 +748,12 @@ class GeminiClient:
             # Prepare prompt
             safe_prompt = prompt_text.replace('\n', ' ').replace('\t', ' ')
 
+            if self.is_image and not (force_text or self.force_text):
+                lower_start = safe_prompt.lstrip().lower()
+                if not (lower_start.startswith("generate an image") or lower_start.startswith("create an image")):
+                    ratio_hint = f" (aspect ratio {self.aspect_ratio})" if self.aspect_ratio else ""
+                    safe_prompt = f"Generate an image{ratio_hint}: {safe_prompt}"
+
             if force_json or self.force_json:
                 safe_prompt += "\nReply with a valid JSON object only, no code block, no extra text."
 
@@ -739,10 +771,10 @@ class GeminiClient:
             # Snapshot the current message count BEFORE clicking Send.
             # This must happen as close as possible to the actual click to avoid
             # a late-arriving previous response inflating the baseline.
-            pre_send_count = await self.page.locator("message-content").count()
+            pre_send_count = await self.page.locator(self._MESSAGE_SELECTOR).count()
 
             # Send prompt - strict selector based on latest DOM with retry/verification
-            send_selector = "[data-test-id='send-button-container'] button[aria-label*='Send']"
+            send_selector = self._SEND_BTN_SELECTOR
             sent = False
 
             # Stop an unfinished previous response before submitting the retry.
@@ -772,6 +804,7 @@ class GeminiClient:
                             # Button didn't hide — server likely rejected the request (503/rate-limit).
                             # Check for a page error toast before assuming the click registered.
                             logger.warning("send_button_still_visible_after_click", attempt=attempt)
+                            await self.dump_page_content(prefix="send_button_still_visible")
                             page_error = await self._detect_page_error()
                             if page_error:
                                 logger.warning("send_rejected_by_server", error=page_error)
@@ -779,6 +812,13 @@ class GeminiClient:
                                 # Raise so the caller's retry logic (get_response) handles resend
                                 self.generation_in_progress = False
                                 raise RuntimeError(f"Send rejected by server: {page_error}")
+                            # Fallback: try pressing Enter if click did not trigger submission
+                            await editor.press("Enter")
+                            try:
+                                await send_button.wait_for(state="hidden", timeout=3000)
+                                logger.info("prompt_sent_verified_after_enter")
+                            except PlaywrightTimeoutError:
+                                pass
                         # Either way, one click is enough — stop the loop.
                         break
                     else:
@@ -867,14 +907,14 @@ class GeminiClient:
         try:
             # If old_count not provided, get it now (fallback for direct calls)
             if old_count is None:
-                old_count = await self.page.locator("message-content").count()
+                old_count = await self.page.locator(self._MESSAGE_SELECTOR).count()
             
             logger.info("old_count", old_count=old_count)
 
             # Wait for count to increase or send button to reappear
             await asyncio.sleep(1) # Ensure DOM has fully updated after sending
             
-            send_selector = "[data-test-id='send-button-container'] button[aria-label*='Send']"
+            send_selector = self._SEND_BTN_SELECTOR
             start_time = time.time()
             success = False
             
@@ -882,8 +922,8 @@ class GeminiClient:
                 try:
                     await self.page.wait_for_function(
                         f"""() => {{
-                            if (document.querySelectorAll('message-content').length > {old_count}) return true;
-                            const sendBtn = document.querySelector("[data-test-id='send-button-container'] button[aria-label*='Send']");
+                            if (document.querySelectorAll("section[data-test-id='model-response'], message-content").length > {old_count}) return true;
+                            const sendBtn = document.querySelector("button[data-test-id='send-button'], [data-test-id='send-button-container'] button[aria-label*='Send']");
                             if (sendBtn && sendBtn.offsetParent !== null) return true;
                             return false;
                         }}""",
@@ -892,7 +932,7 @@ class GeminiClient:
                 except PlaywrightTimeoutError:
                     pass
                 
-                current_count = await self.page.locator("message-content").count()
+                current_count = await self.page.locator(self._MESSAGE_SELECTOR).count()
                 if current_count > old_count:
                     success = True
                     break
@@ -955,13 +995,18 @@ class GeminiClient:
             current_text = ""
             
             # bananabot: message_elements = driver.find_elements(..., "message-content")
-            message_elements = self.page.locator("message-content")
+            message_elements = self.page.locator(self._MESSAGE_SELECTOR)
             count = await message_elements.count()
             
             if count > 0:
                 last_message = message_elements.nth(count - 1)
-                # Use evaluate to get innerText to preserve newlines from <p> and <br> tags
-                current_text = (await last_message.evaluate("el => el.innerText") or "").strip()
+                # Use evaluate to get innerText to preserve newlines from <p> and <br> tags,
+                # stripping action-bar buttons so icon ligature names aren't included.
+                current_text = (await last_message.evaluate("""el => {
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll('[data-testid="chat-response-action-bar"], [data-test-id="image-overflow-menu-button"], [data-test-id="edit-image-button"]').forEach(n => n.remove());
+                    return clone.innerText;
+                }""") or "").strip()
             
             if current_text:
                 if current_text == last_text:
@@ -1052,18 +1097,23 @@ class GeminiClient:
     async def get_image_response(self, old_count: Optional[int] = None, retry_count: int = 0) -> Tuple[Optional[str], Optional[str]]:
         """Wait for image generation to complete and return the URL and optional error message with retry logic"""
         logger.info("waiting_for_image", retry_count=retry_count)
+        self.last_image_alt = None
         
         try:
-            send_selector = "[data-test-id='send-button-container'] button[aria-label*='Send']"
+            send_selector = self._SEND_BTN_SELECTOR
             
+            dumped_early_send = False
             # Poll for new image src AND error text in the LAST message-content
             for _ in range(self.settings.image_generation_timeout):
                 if old_count is not None:
-                    current_count = await self.page.locator("message-content").count()
+                    current_count = await self.page.locator(self._MESSAGE_SELECTOR).count()
                     if current_count <= old_count:
                         send_btn = self.page.locator(send_selector).first
                         if await send_btn.is_visible(timeout=500):
                             logger.warning("generation_failed_early_send_button_visible_retrying_click")
+                            if not dumped_early_send:
+                                await self.dump_page_content(prefix="generation_failed_early_send_visible")
+                                dumped_early_send = True
                             # Check if Gemini is showing a transient error toast
                             page_error = await self._detect_page_error()
                             if page_error:
@@ -1086,34 +1136,51 @@ class GeminiClient:
                         continue
 
                 # Restrict to the last message to ensure we get the latest generation
-                last_msg = self.page.locator("message-content").last
+                last_msg = self.page.locator(self._MESSAGE_SELECTOR).last
                 
                 # Make sure the message element exists before querying
                 if await last_msg.count() > 0:
-                    images = await last_msg.locator("generated-image img").all()
+                    images = await last_msg.locator(self._GENERATED_IMAGE_SELECTOR).all()
                     
-                    new_srcs = []
+                    new_images = []
                     for img in images:
                         try:
                             src = await img.get_attribute("src")
                             if src and src not in self.generated_images:
-                                new_srcs.append(src)
+                                alt = await img.get_attribute("alt")
+                                new_images.append((src, alt))
                         except Exception:
                             continue
 
-                    if new_srcs:
+                    if new_images:
                         # Add all new srcs to the list
-                        for src in new_srcs:
+                        for src, _ in new_images:
                             self.generated_images.append(src)
                             
                         # Return the LAST new image in this set (often the most "latest")
-                        latest_src = new_srcs[-1]
-                        logger.info("new_image_found", src=latest_src[:50] + "...")
+                        latest_src, latest_alt = new_images[-1]
+                        self.last_image_alt = latest_alt.strip() if latest_alt else None
+                        logger.info("new_image_found", src=latest_src[:50] + "...", has_alt=bool(self.last_image_alt))
 
                         await self.page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                         await asyncio.sleep(3)
 
+                        # Re-read alt after settle wait (Gemini populates full alt text asynchronously)
+                        for _ in range(20):
+                            try:
+                                settled_alt = await last_msg.locator(self._GENERATED_IMAGE_SELECTOR).last.get_attribute("alt")
+                                if settled_alt:
+                                    cleaned_alt = settled_alt.strip()
+                                    if len(cleaned_alt) > len(self.last_image_alt or ""):
+                                        self.last_image_alt = cleaned_alt
+                                    if cleaned_alt and cleaned_alt.lower() != ", ai generated":
+                                        break
+                            except Exception:
+                                pass
+                            await asyncio.sleep(0.5)
+
                         src_highres = re.sub(r'1024-rj', '16383', latest_src)
+                        src_highres = re.sub(r'=s\d+(-[a-z]+)?$', '=s0', src_highres)
                         return src_highres, None
 
                 # Check for AI refusal text to fail fast
@@ -1199,32 +1266,86 @@ class GeminiClient:
             self.generation_in_progress = False
             self.is_last_response_image = True
 
+    async def _download_reference_image(self, url: str) -> str:
+        """Download a reference image from URL into femini's cache directory if not already present."""
+        cache_dir = self.settings.download_path / "reference_images"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+        existing = next(
+            (p for p in cache_dir.glob(f"{url_hash}.*") if p.is_file() and not p.name.endswith(".tmp") and p.stat().st_size > 0),
+            None,
+        )
+        if existing is not None:
+            logger.info("reference_image_cache_hit", url=url, path=str(existing))
+            return str(existing)
+
+        content_type_exts = {
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/png": ".png",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Failed to download reference_image_url ({resp.status}): {url}")
+                data = await resp.read()
+                if not data:
+                    raise RuntimeError(f"Empty response downloading reference_image_url: {url}")
+
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                ext = content_type_exts.get(ctype)
+                if not ext:
+                    url_ext = Path(urlparse(url).path).suffix.lower()
+                    ext = url_ext if url_ext in {".png", ".jpg", ".jpeg", ".webp", ".gif"} else ".png"
+
+        target_path = cache_dir / f"{url_hash}{ext}"
+        tmp_path = cache_dir / f"{url_hash}{ext}.{os.getpid()}.tmp"
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, target_path)
+        logger.info("reference_image_downloaded_from_url", url=url, path=str(target_path), size=len(data))
+        return str(target_path)
+
     async def set_as_image(self, enable: bool = True, reference_starred_drive_image_name: Optional[str] = None, reference_image_path: Optional[str] = None, aspect_ratio: Optional[str] = None):
         """Set the input mode to image or text"""
         await self.wait_for_completion()
         self.is_image = enable
+        self.aspect_ratio = aspect_ratio.strip() if (enable and aspect_ratio) else None
 
+        # Stay on /app rather than clicking "Create image":
+        # Clicking "Create image" navigates /app -> /image, where file upload and Send break.
         if enable and reference_image_path:
             self.reference_image_path = reference_image_path
             logger.info("uploading_image_from_path", path=reference_image_path)
-            
+
             try:
-                uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
+                uploader_btn = self.page.locator(self._UPLOADER_BTN_SELECTOR).first
                 await self._click_uploader_button(uploader_btn)
                 await asyncio.sleep(1)
             except Exception as e:
                 logger.warning("failed_to_click_uploader_btn", error=str(e))
-                
+
             file_input = self.page.locator('input.hidden-file-input[type="file"], input[type="file"]').first
             await file_input.set_input_files(reference_image_path)
-            await asyncio.sleep(2)
+
+            try:
+                await self.page.locator("button[aria-label='Remove attachment']").first.wait_for(state="visible", timeout=15000)
+                logger.info("attachment_preview_visible", path=reference_image_path)
+            except PlaywrightTimeoutError:
+                logger.warning("attachment_preview_not_visible_after_upload", path=reference_image_path)
+                await self.dump_page_content(prefix="attachment_preview_not_visible")
+            await asyncio.sleep(1)
         elif enable and reference_starred_drive_image_name:
             self.reference_starred_drive_image_name = reference_starred_drive_image_name
 
             # Add retry with page reload if uploader-drive-button times out
             for attempt in range(3):
                 try:
-                    uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
+                    uploader_btn = self.page.locator(self._UPLOADER_BTN_SELECTOR).first
                     await self._click_uploader_button(uploader_btn)
 
                     drive_uploader = self.page.locator(
@@ -1255,20 +1376,20 @@ class GeminiClient:
                         logger.info("connect_button_found_clicking")
                         await connect_btn.click()
                         await asyncio.sleep(1)
-                        
+
                     # Check Agree
                     agree_btn = self.page.locator("gem-button[data-test-id='upload-image-agree-button'] button, button:has-text('Agree')").first
                     if await agree_btn.is_visible():
                         logger.info("agree_button_found_clicking")
                         await agree_btn.click()
                         await asyncio.sleep(1)
-                        
+
                     # If the iframe is visible, we are ready to proceed
                     if await self.page.locator("div.google-picker iframe").first.is_visible():
                         break
                 except Exception as e:
                     logger.debug("error_checking_popups", error=str(e))
-                
+
                 await asyncio.sleep(0.5)
 
             # Switch to the Google Picker iframe
@@ -1291,71 +1412,6 @@ class GeminiClient:
             await asyncio.sleep(2)
             # await self.page.wait_for_load_state("networkidle") # Removed as it's unreliable in AI Studio
 
-        # Logic ported from bananabot2.py: only toggle if not already in image mode
-        if not self.is_last_response_image:
-            logger.debug("switching_to_image_mode")
-            
-            # The toolbox is now inside the "Upload and tools" menu
-            # Only click the menu if we didn't already click it for drive upload above
-            # (If we did drive upload, the menu might still be open or closed, but actually after drive upload the Google picker opens. 
-            # Wait, if we did drive upload, we probably don't need to do "Create image" because the prompt handles it? No, set_as_image sets the tool.)
-            # Actually we should click the Upload and tools button to open the menu.
-            uploader_btn = self.page.locator("button[aria-label='Upload and tools'], uploader").first
-            
-            # Support both new gem-menu-item UI and legacy toolbox-drawer-item UI
-            create_images_selector = (
-                "//gem-menu-item[.//span[contains(normalize-space(.), 'Create image')]]"
-                " | //toolbox-drawer-item//div[contains(text(), 'Create image')]/ancestor::button"
-            )
-            create_images_btn = self.page.locator(create_images_selector).first
-
-            # Only click uploader_btn if the menu is not already open (e.g. after file upload)
-            drawer_opened = await create_images_btn.is_visible(timeout=500)
-            if not drawer_opened:
-                try:
-                    await self._click_uploader_button(uploader_btn)
-                    await asyncio.sleep(1)
-                except Exception as e:
-                    logger.warning("failed_to_click_uploader_btn", error=str(e))
-
-                # Retry loop for opening menu
-                for attempt in range(3):
-                    try:
-                        if await create_images_btn.is_visible(timeout=5000):
-                            drawer_opened = True
-                            break
-                        else:
-                            logger.warning("create_images_btn_not_visible_retrying", attempt=attempt)
-                            # Maybe the menu closed, try opening it again
-                            await self._click_uploader_button(uploader_btn)
-                            await asyncio.sleep(1)
-                    except Exception as e:
-                        logger.warning("error_finding_create_image_btn", attempt=attempt, error=str(e))
-                        await asyncio.sleep(1)
-
-            if not drawer_opened:
-                logger.error("failed_to_open_toolbox_drawer_after_retries")
-            
-            try:
-                await create_images_btn.wait_for(state="visible", timeout=5000)
-                await create_images_btn.click()
-                logger.debug("clicked_create_images")
-                # Wait for tool selection to register
-                await asyncio.sleep(1)
-            except Exception as e:
-                # Diagnostic screenshot and HTML dump
-                try:
-                    await self.dump_page_content(prefix="failed_to_click_create_images")
-                except Exception as dump_err:
-                    logger.warning("failed_to_dump_on_failed_to_click_create_images", error=str(dump_err))
-                
-                logger.error("failed_to_click_create_images", error=str(e))
-                # Fallback: click via aria-label matching the zero-state card button
-                await self.page.locator("button[aria-label*='Create image']").first.click()
-
-        if enable and aspect_ratio:
-            await self.select_aspect_ratio(aspect_ratio)
-
     async def select_aspect_ratio(self, aspect_ratio: str):
         """Select the desired aspect ratio from the input-companion chip menu."""
         target_ratio = aspect_ratio.strip()
@@ -1366,12 +1422,20 @@ class GeminiClient:
             chip_btn = self.page.locator(
                 "input-companion-chip button[aria-label*='Aspect ratio'], "
                 "input-companion-chip button:has-text('Aspect ratio'), "
+                "input-area-v2 button:has-text('Aspect ratio'), "
                 "input-companion-chip button:has(mat-icon[fonticon='aspect_ratio']), "
-                "input-companion-chip button:has(mat-icon[fonticon^='crop_'])"
+                "input-companion-chip button:has(mat-icon[fonticon^='crop_']), "
+                "input-area-v2 button:has(mat-icon[fonticon^='crop_'])"
             ).first
-            await chip_btn.wait_for(state="visible", timeout=5000)
+            if not await chip_btn.is_visible(timeout=2000):
+                # On /image, input-companion has input-companion-wrapper-hidden until editor is focused
+                editor = self.page.locator("div.ql-editor[contenteditable='true']").first
+                if await editor.is_visible(timeout=2000):
+                    await editor.click()
+            await chip_btn.wait_for(state="visible", timeout=10000)
         except Exception:
             logger.warning("aspect_ratio_chip_not_visible", aspect_ratio=target_ratio)
+            await self.dump_page_content(prefix="aspect_ratio_chip_not_visible")
             return
 
         try:
@@ -1384,8 +1448,16 @@ class GeminiClient:
                 return
 
             await chip_btn.click()
-            menu = self.page.locator(".cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']").last
-            await menu.wait_for(state="visible", timeout=3000)
+            aria_controls = await chip_btn.get_attribute("aria-controls")
+            if aria_controls:
+                menu = self.page.locator(f"#{aria_controls}").first
+            else:
+                menu = self.page.locator("div[role='menu'][aria-label='Aspect ratio'], .cdk-overlay-pane [role='menu']").last
+            try:
+                await menu.wait_for(state="visible", timeout=3000)
+            except PlaywrightTimeoutError:
+                if not await menu.is_visible(timeout=500):
+                    raise
 
             items = await menu.locator("[role='menuitem'], [role='menuitemradio'], button.mat-mdc-menu-item, gem-menu-item").all()
             available_options = []
@@ -1427,6 +1499,7 @@ class GeminiClient:
             if await deselect_btn.is_visible():
                 await deselect_btn.click()
                 self.is_image = False
+                self.aspect_ratio = None
                 logger.debug("deselected_image_mode")
                 await asyncio.sleep(1)
         except Exception as e:
@@ -1479,21 +1552,24 @@ class GeminiClient:
                 download_btn = self.page.locator("button[aria-label*='ownload']").last
                 if await download_btn.count() > 0:
                     logger.info("download_button_found", url=url[:80], attempt=attempt + 1)
-                    # Focus the button first (as required by Gemini's JS handler)
-                    await download_btn.focus()
-                    await asyncio.sleep(0.3)
+                    if not await download_btn.is_enabled(timeout=2000):
+                        logger.info("download_button_disabled_falling_back", url=url[:80], attempt=attempt + 1)
+                    else:
+                        # Focus the button first (as required by Gemini's JS handler)
+                        await download_btn.focus()
+                        await asyncio.sleep(0.3)
 
-                    async with self.page.expect_download(timeout=30_000) as dl_info:
-                        await download_btn.click()
+                        async with self.page.expect_download(timeout=10_000) as dl_info:
+                            await download_btn.click(timeout=5_000)
 
-                    download = await dl_info.value
-                    await download.save_as(filename)
-                    content = open(filename, 'rb').read() if return_data else None
-                    logger.info("image_downloaded_via_button", filename=filename, size=os.path.getsize(filename))
+                        download = await dl_info.value
+                        await download.save_as(filename)
+                        content = open(filename, 'rb').read() if return_data else None
+                        logger.info("image_downloaded_via_button", filename=filename, size=os.path.getsize(filename))
 
-                    if return_data:
-                        return filename, content
-                    return filename, None
+                        if return_data:
+                            return filename, content
+                        return filename, None
                 else:
                     logger.warning("download_button_not_found", url=url[:80], attempt=attempt + 1)
             except Exception as e:
@@ -1689,10 +1765,14 @@ class GeminiClient:
 
             # Handle image mode
             if request.is_image:
+                ref_image_path = request.reference_image_path
+                if not ref_image_path and getattr(request, "reference_image_url", None):
+                    ref_image_path = await self._download_reference_image(request.reference_image_url)
+
                 await self.set_as_image(
                     True,
                     request.reference_image_name,
-                    request.reference_image_path,
+                    ref_image_path,
                     aspect_ratio=getattr(request, "aspect_ratio", None),
                 )
             elif self.is_last_response_image:
@@ -1804,7 +1884,8 @@ class GeminiClient:
                     response = {
                         "type": "image",
                         "url": result_url,
-                        "path": final_path if should_save_to_disk else None,
+                        "path": final_path,
+                        "alt_text": self.last_image_alt,
                         "chat_id": chat_id,
                         "account_id": account_id,
                         "success": True
@@ -1881,7 +1962,7 @@ class GeminiClient:
                                 while time.monotonic() < deadline and missing:
                                     await asyncio.sleep(0.5)
                                     try:
-                                        message_elements = self.page.locator("message-content")
+                                        message_elements = self.page.locator(self._MESSAGE_SELECTOR)
                                         count = await message_elements.count()
                                         if count == 0:
                                             continue

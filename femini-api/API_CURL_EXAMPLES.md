@@ -144,6 +144,19 @@ curl -X POST http://localhost:12000/api/v1/submit \
   }'
 ```
 
+#### Request with Reference Image (From URL — Cached Locally)
+Downloads the image into `<DOWNLOAD_DIR>/reference_images/` on first request and reuses the cached file if already present:
+```bash
+curl -X POST http://localhost:12000/api/v1/submit \
+  -H "Content-Type: application/json" \
+  -d '{
+    "prompt": "Modify this image to be in black and white",
+    "is_image": true,
+    "return_image_data": true,
+    "reference_image_url": "https://example.com/image.png"
+  }'
+```
+
 #### DeepSeek Specific Request (DeepThink & Search)
 ```bash
 curl -X POST http://localhost:12000/api/v1/submit \
@@ -222,6 +235,8 @@ data: {"status": "processing", "task_id": "abc123-def456-ghi789", "message": "Pr
 data: {"status": "completed", "task_id": "abc123-def456-ghi789", "message": "Request completed successfully", "processing_time": 15.23, "result": {"text": "Hello! I'm doing well, thank you for asking!"}, "credential_key": "account1"}
 ```
 
+For image requests, `result` includes `type`, `url`, `path` (when `download=true`), `alt_text`, `chat_id`, `account_id`, and `success`.
+
 ## 5. Get Task Status
 
 ### GET /api/v1/status/{task_id}
@@ -240,6 +255,15 @@ curl -X GET http://localhost:12000/api/v1/status/abc123-def456-ghi789
   "updated_at": "2026-02-15T13:00:15.230000",
   "credential_key": "account1",
   "processing_time": 15.23,
+  "result": {
+    "type": "image",
+    "url": "https://lh3.google.com/...",
+    "path": "/path/to/downloads/IMG_20261217_120000.png",
+    "alt_text": "Generated image description...",
+    "chat_id": "e99d8ba31cc19084",
+    "account_id": null,
+    "success": true
+  },
   "error": null
 }
 ```

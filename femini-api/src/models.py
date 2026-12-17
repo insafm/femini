@@ -20,6 +20,7 @@ class SubmitRequest(BaseModel):
     gemini_model: Optional[str] = Field(None, description="Gemini model to use for this request")
     reference_image_name: Optional[str] = Field(None, description="Reference image from Google Drive")
     reference_image_path: Optional[str] = Field(None, description="Local path to reference image")
+    reference_image_url: Optional[str] = Field(None, description="URL of reference image to download and cache locally")
     filename_suffix: str = Field("", description="Suffix for saved filenames")
     save_dir: Optional[str] = Field(None, description="Custom directory to save downloads")
     download: bool = Field(False, description="Whether to save the response to a file (image or text)")
@@ -65,6 +66,7 @@ class StatusResponse(BaseModel):
     updated_at: str
     credential_key: Optional[str] = None
     processing_time: Optional[float] = None
+    result: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
 
 class ResultResponse(BaseModel):
