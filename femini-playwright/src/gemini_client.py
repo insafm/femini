@@ -14,7 +14,10 @@ import aiohttp
 import cv2
 import numpy as np
 from json_repair import repair_json
-from playwright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
+try:
+    from patchright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
+except ImportError:
+    from playwright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
 
 from .config import Credential, Settings
 from .image_cleaner import clean_image
@@ -299,7 +302,7 @@ class GeminiClient:
             # Double-check: look for a known logged-in element (the chat editor)
             try:
                 editor = self.page.locator(self._EDITOR_SELECTOR).first
-                if await editor.is_visible(timeout=3000):
+                if await editor.is_visible(timeout=8000):
                     logger.debug("editor_found_confirming_logged_in")
                     return True
             except Exception:

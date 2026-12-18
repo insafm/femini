@@ -5,7 +5,10 @@ import traceback
 import re
 from typing import Optional, Dict, Any, Tuple, List
 import structlog
-from playwright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
+try:
+    from patchright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
+except ImportError:
+    from playwright.async_api import BrowserContext, Page, Locator, TimeoutError as PlaywrightTimeoutError
 from json_repair import repair_json
 
 from .config import Credential, Settings

@@ -1,7 +1,17 @@
 import asyncio
+import os
+import re
+import shutil
 import signal
+import subprocess
+from pathlib import Path
 from typing import Dict, Optional, List
-from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+try:
+    from patchright.async_api import async_playwright, Browser, BrowserContext, Page
+    _USING_PATCHRIGHT = True
+except ImportError:
+    from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+    _USING_PATCHRIGHT = False
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -53,8 +63,21 @@ class BrowserManager:
 
     # Match the installed Playwright Chromium version so User-Agent, sec-ch-ua,
     # navigator.userAgentData, and the binary/TLS fingerprint all agree.
-    _CHROME_VERSION = "145.0.7632.6"
-    _CHROME_MAJOR = "145"
+    _CHROME_VERSION = "160.0.8195.19"
+    _CHROME_MAJOR = "160"
+
+    @classmethod
+    def _detect_chrome_version(cls, executable_path: str) -> tuple[str, str]:
+        """Detect the installed Playwright Chromium version dynamically."""
+        try:
+            out = subprocess.check_output([executable_path, "--version"], text=True, timeout=5).strip()
+            match = re.search(r"(\d+\.\d+\.\d+\.\d+)", out)
+            if match:
+                ver = match.group(1)
+                return ver, ver.split(".")[0]
+        except Exception:
+            pass
+        return cls._CHROME_VERSION, cls._CHROME_MAJOR
     _USER_AGENT = (
         f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         f"(KHTML, like Gecko) Chrome/{_CHROME_VERSION} Safari/537.36"
@@ -65,29 +88,82 @@ class BrowserManager:
         f'"Google Chrome";v="{_CHROME_MAJOR}"'
     )
 
+    @staticmethod
+    def _cleanup_stale_profile_locks(user_data_path: Path) -> None:
+        """Remove stale Chromium Singleton* locks left behind by crashed processes."""
+        lock_file = user_data_path / "SingletonLock"
+        if not (lock_file.exists() or lock_file.is_symlink()):
+            return
+        try:
+            target = os.readlink(lock_file)
+            pid_str = target.rsplit("-", 1)[-1]
+            if pid_str.isdigit():
+                try:
+                    os.kill(int(pid_str), 0)
+                    return  # Process is still alive; do not touch lock
+                except ProcessLookupError:
+                    pass
+                except PermissionError:
+                    return
+        except OSError:
+            pass
+
+        for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            p = user_data_path / name
+            try:
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            except OSError:
+                pass
+        logger.info("removed_stale_profile_locks", user_data_path=str(user_data_path))
+
     async def _create_context(self, credential, service: str = "gemini") -> BrowserContext:
         """Create persistent browser context for a credential"""
         user_data_path = self.settings.get_user_data_path(credential.key, service)
+        self._cleanup_stale_profile_locks(user_data_path)
 
-        # Use launch_persistent_context for automatic user_data persistence
-        context = await self.playwright.chromium.launch_persistent_context(
+        launch_kwargs = dict(
             user_data_dir=str(user_data_path),
             headless=self.settings.headless,
-            # UA must match the sec-ch-ua major version — mismatch is a red flag
-            user_agent=self._USER_AGENT,
+            ignore_default_args=["--enable-automation"],
             ignore_https_errors=True,
             viewport={"width": 1800, "height": 850},
-            # Override Chromium's own sec-ch-ua headers which expose the "Chromium" brand.
-            # Real Chrome always includes the "Google Chrome" brand — its absence is detected.
-            # NOTE: The "Not?A_Brand" format (with '?') changed across Chrome versions;
-            # it must match exactly what the target Chrome major sends.
-            extra_http_headers={
+            args=[
+                "--no-sandbox",
+                "--disable-notifications",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--disable-background-timer-throttling",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--start-maximized",
+                "--window-size=1800,850",
+                "--force-device-scale-factor=1",
+            ],
+        )
+
+        if shutil.which("google-chrome") or shutil.which("google-chrome-stable"):
+            launch_kwargs["channel"] = "chrome"
+
+        if not _USING_PATCHRIGHT:
+            chrome_ver, chrome_major = self._detect_chrome_version(self.playwright.chromium.executable_path)
+            self._USER_AGENT = (
+                f"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
+            )
+            self._SEC_CH_UA = (
+                f'"Not?A_Brand";v="24", '
+                f'"Chromium";v="{chrome_major}", '
+                f'"Google Chrome";v="{chrome_major}"'
+            )
+            launch_kwargs["user_agent"] = self._USER_AGENT
+            launch_kwargs["extra_http_headers"] = {
                 "sec-ch-ua": self._SEC_CH_UA,
-                "sec-ch-ua-full-version": f'"{self._CHROME_VERSION}"',
+                "sec-ch-ua-full-version": f'"{chrome_ver}"',
                 "sec-ch-ua-full-version-list": (
                     f'"Not?A_Brand";v="24.0.0.0", '
-                    f'"Chromium";v="{self._CHROME_VERSION}", '
-                    f'"Google Chrome";v="{self._CHROME_VERSION}"'
+                    f'"Chromium";v="{chrome_ver}", '
+                    f'"Google Chrome";v="{chrome_ver}"'
                 ),
                 "sec-ch-ua-platform": '"Linux"',
                 "sec-ch-ua-platform-version": '""',
@@ -98,38 +174,23 @@ class BrowserManager:
                 "sec-ch-ua-wow64": "?0",
                 "sec-ch-ua-form-factors": '"Desktop"',
                 "accept-language": "en-US,en;q=0.9",
-            },
-            args=[
-                "--no-sandbox",
-                "--disable-notifications",
+            }
+            launch_kwargs["args"].extend([
                 "--disable-blink-features=AutomationControlled",
                 "--disable-extensions",
                 "--disable-plugins-discovery",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-background-timer-throttling",
-                "--disable-backgrounding-occluded-windows",
-                "--disable-renderer-backgrounding",
-                "--start-maximized",
-                "--window-size=1800,850",
-                "--force-device-scale-factor=1",
-            ]
-        )
+            ])
+
+        context = await self.playwright.chromium.launch_persistent_context(**launch_kwargs)
         
         # Set default timeout for all pages in this context
         context.set_default_timeout(self.settings.timeout * 1000)
 
-        # Strip x-client-data from every request at the context level.
-        # This header is a Chrome-internal protobuf of experiment IDs — Playwright sends
-        # a minimal/fake value which is worse than sending nothing at all.
-        await context.route("**/*", self._strip_detection_headers)
-
-        # Set up context-level event handlers
-        context.on("page", self._on_new_page)
-        
-        # Apply stealth to the default page that was auto-created
-        for page in context.pages:
-            await self._on_new_page(page)
+        if not _USING_PATCHRIGHT:
+            await context.route("**/*", self._strip_detection_headers)
+            context.on("page", self._on_new_page)
+            for page in context.pages:
+                await self._on_new_page(page)
 
         self.contexts[credential.key] = context
         self.last_activity[credential.key] = asyncio.get_event_loop().time()
