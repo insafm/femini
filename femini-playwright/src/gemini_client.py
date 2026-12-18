@@ -1335,12 +1335,23 @@ class GeminiClient:
             file_input = self.page.locator('input.hidden-file-input[type="file"], input[type="file"]').first
             await file_input.set_input_files(reference_image_path)
 
+            ref_name = Path(reference_image_path).name
+            preview_locator = self.page.locator(
+                f"button[aria-label='Remove attachment'], "
+                f"button[aria-label='Remove {ref_name}'], "
+                f"button[aria-label='{ref_name}']"
+            ).first
             try:
-                await self.page.locator("button[aria-label='Remove attachment']").first.wait_for(state="visible", timeout=15000)
+                await preview_locator.wait_for(state="visible", timeout=15000)
                 logger.info("attachment_preview_visible", path=reference_image_path)
             except PlaywrightTimeoutError:
                 logger.warning("attachment_preview_not_visible_after_upload", path=reference_image_path)
                 await self.dump_page_content(prefix="attachment_preview_not_visible")
+            try:
+                if await uploader_btn.get_attribute("aria-expanded") == "true":
+                    await self.page.keyboard.press("Escape")
+            except Exception:
+                pass
             await asyncio.sleep(1)
         elif enable and reference_starred_drive_image_name:
             self.reference_starred_drive_image_name = reference_starred_drive_image_name
